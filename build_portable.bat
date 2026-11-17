@@ -1,27 +1,22 @@
 @echo off
 rem ===============================================================
-rem 一键打包构建 AIVision 绿色独立便携发行版 (AIVision_Portable)
-rem 内置完整运行依赖 (Python 3.11 + PyTorch CUDA 12.1 + Paddle + PyQt6 + 模型权重)
+rem 一键打包构建 AIVision 绿色独立便携发行版 (window_exe)
 rem ===============================================================
 chcp 65001 >nul
 cd /d "%~dp0"
 
-echo ===============================================================
-echo 正在准备打包 AIVision 绿色独立便携版...
-echo 输出目录: %~dp0AIVision_Portable
-echo ===============================================================
-
-set PYTHON_EXE=C:\Users\lucas\.conda\envs\py11\python.exe
-if not exist "%PYTHON_EXE%" (
-    echo [错误] 未找到指定的 Conda Python 环境: %PYTHON_EXE%
-    echo 请确认 py11 环境路径是否正确。
-    pause
-    exit /b 1
+if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" (
+    set "PYTHON_EXE=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+) else if exist "C:\Users\lucas\AppData\Local\Programs\Python\Python310\python.exe" (
+    set "PYTHON_EXE=C:\Users\lucas\AppData\Local\Programs\Python\Python310\python.exe"
+) else (
+    set "PYTHON_EXE=python"
 )
 
-"%PYTHON_EXE%" "model\weld\launcher\build_portable.py" %*
-
-echo.
-echo 打包执行完成。
-pause
-
+"%PYTHON_EXE%" "%~dp0build_window_exe.py" %*
+if errorlevel 1 (
+    echo.
+    echo [错误] 打包执行出错，退出码: %errorlevel%
+    pause
+    exit /b %errorlevel%
+)

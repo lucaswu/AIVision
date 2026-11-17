@@ -32,13 +32,28 @@ from utils.wide_slice_utils import (
 
 def _load_rfdet_model_kwargs(model_path: Path) -> Dict[str, Any]:
     """Extract inference-relevant kwargs stored in the RF-DETR checkpoint."""
+    if not model_path.exists():
+        return {}
+    sidecar = Path(str(model_path) + ".args.json")
+    try:
+        file_size = model_path.stat().st_size
+    except OSError:
+        file_size = -1
+    if sidecar.exists():
+        try:
+            import json
+
+            cached = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("_size") == file_size:
+                return {k: v for k, v in cached.items() if not k.startswith("_")}
+        except Exception:
+            pass
+
     try:
         import torch
     except ImportError:
         return {}
 
-    if not model_path.exists():
-        return {}
     try:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
     except Exception:
@@ -82,6 +97,16 @@ def _load_rfdet_model_kwargs(model_path: Path) -> Dict[str, Any]:
             value = getattr(args, field)
             if value is not None:
                 extracted[field] = value
+    if extracted and file_size > 0:
+        try:
+            import json
+
+            sidecar.write_text(
+                json.dumps({"_size": file_size, **extracted}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
     return extracted
 
 
@@ -800,8 +825,12 @@ def _run_wide_slice_detection(aligned_roi: np.ndarray,
                         x_offset = bottom_patch.x_offset
                         local_y1 = y1 - plan.roi_height
                         local_y2 = y2 - plan.roi_height
-                    if (x2 - x1) > 0.96 * cur_patch.width and float(det.get("confidence", 0.0)) < 0.5:
-                        continue
+                    conf_val = float(det.get("confidence", 0.0))
+                    box_h = abs(local_y2 - local_y1)
+                    if (x2 - x1) > 0.96 * cur_patch.width and conf_val < 0.5:
+                        # 仅过滤低分(<0.30)或高宽粗胖(>22%焊缝高)的背景伪框，保留真实跨全切片的细长线性缺陷
+                        if conf_val < 0.30 or box_h > 0.22 * max(plan.roi_height, 1):
+                            continue
                     new_det = det.copy()
                     new_det["bbox"] = [
                         float(np.clip(x1 + x_offset, 0, plan.roi_width)),
@@ -816,8 +845,11 @@ def _run_wide_slice_detection(aligned_roi: np.ndarray,
                 for det in raw:
                     bbox = det["bbox"]
                     unscaled_w = (bbox[2] - bbox[0]) / scale
-                    if unscaled_w > 0.96 * patch.width and float(det.get("confidence", 0.0)) < 0.5:
-                        continue
+                    unscaled_h = abs(bbox[3] - bbox[1]) / scale
+                    conf_val = float(det.get("confidence", 0.0))
+                    if unscaled_w > 0.96 * patch.width and conf_val < 0.5:
+                        if conf_val < 0.30 or unscaled_h > 0.22 * max(patch.height, 1):
+                            continue
                     new_det = det.copy()
                     new_det["bbox"] = [
                         float((bbox[0] - pad_left) / scale + patch.x_offset),
@@ -1385,16 +1417,32 @@ def _merge_classwise_overlapping_boxes(detections: List[Dict[str, Any]],
         best_w = abs(best_box[2] - best_box[0])
         best_h = abs(best_box[3] - best_box[1])
         best_len = max(best_w, best_h)
+        best_minor = min(best_w, best_h)
+        best_aspect = best_len / max(best_minor, 1.0)
+        best_src = best.get("source")
         fused = best.copy()
 
-        # 仅将置信度足够高（>=0.7*best_conf）且尺寸合理（长轴<=1.35*best_len）的框纳入边界融合，
-        # 防止弱置信度的边缘大粗框/拖尾框将缺陷起始点或终点大幅往外拉伸
+        # 仅将置信度足够高且尺寸合理的框纳入边界融合，防止弱置信度的边缘大粗框将起止点虚假外拉；
+        # 对相邻滑窗切片间细长比一致（aspect>=5 且短轴相近）的连续线性缺陷放宽长轴比例至 2.5 倍以防跨切片截断
         valid_boxes = []
         for i in indices:
             box = detections[i]["bbox"]
             conf = float(detections[i].get("confidence", 0.0))
-            box_len = max(abs(box[2] - box[0]), abs(box[3] - box[1]))
-            if conf >= 0.70 * best_conf and box_len <= 1.35 * max(best_len, 1.0):
+            bw = abs(box[2] - box[0])
+            bh = abs(box[3] - box[1])
+            box_len = max(bw, bh)
+            box_minor = min(bw, bh)
+            box_aspect = box_len / max(box_minor, 1.0)
+            is_slender_slice_pair = (
+                best_src == "wide_slice"
+                and detections[i].get("source") == "wide_slice"
+                and conf >= max(0.80 * best_conf, 0.30)
+                and best_aspect >= 5.0
+                and box_aspect >= 5.0
+                and box_minor <= 1.60 * max(best_minor, 1.0)
+            )
+            max_len_ratio = 2.50 if is_slender_slice_pair else 1.35
+            if conf >= 0.70 * best_conf and box_len <= max_len_ratio * max(best_len, 1.0):
                 valid_boxes.append(box)
         if not valid_boxes:
             valid_boxes = [best_box]

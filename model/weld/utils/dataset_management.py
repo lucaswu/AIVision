@@ -9,7 +9,10 @@ import shutil
 import yaml
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
-from sklearn.model_selection import train_test_split
+try:
+    from sklearn.model_selection import train_test_split
+except ImportError:
+    train_test_split = None
 
 
 def create_directory_structure(base_dir: str, include_test: bool = False):
@@ -118,6 +121,7 @@ def train_val_split(data_list: List, val_size: float = 0.2,
     Returns:
         (train_list, val_list)
     """
+    from sklearn.model_selection import train_test_split
     train_list, val_list = train_test_split(
         data_list, test_size=val_size, random_state=random_seed
     )

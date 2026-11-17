@@ -23,6 +23,34 @@ class EngineProbe(QThread):
             self.failed.emit(str(exc))
 
 
+class ModelPreloadWorker(QThread):
+    """应用启动后后台预加载推理模型，避免点击开始后再长时间等待。"""
+
+    log = pyqtSignal(str)
+    done = pyqtSignal(bool)
+    failed = pyqtSignal(str)
+
+    def __init__(self, engine: InferenceEngine, cfg: RunConfig, parent=None):
+        super().__init__(parent)
+        self._engine = engine
+        self._cfg = cfg
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        if self._cancel.is_set():
+            self.done.emit(False)
+            return
+        self._engine.set_log(self.log.emit)
+        try:
+            loaded = self._engine.preload(self._cfg, should_cancel=self._cancel.is_set)
+            self.done.emit(loaded)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class InferenceWorker(QThread):
     log = pyqtSignal(str)
     progress = pyqtSignal(int, int, str, str)  # current, total, file, stage

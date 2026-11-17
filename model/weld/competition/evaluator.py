@@ -102,6 +102,7 @@ class DefectRecord:
     length_mm: Optional[float] = None
     points: Optional[int] = None
     aspect_ratio: Optional[float] = None
+    confidence: Optional[float] = None
     member_count: int = 1
     roi_index: int = 0
     bbox_original: List[float] = field(default_factory=list)
@@ -179,6 +180,7 @@ class _Det:
     a: Tuple[float, float]  # 沿焊缝区间（mm）
     c: Tuple[float, float]  # 垂直焊缝区间（mm）
     aspect_ratio: float = 1.0
+    conf: Optional[float] = None
 
 
 @dataclass
@@ -190,6 +192,7 @@ class _Piece:
     roi: int
     a: Tuple[float, float]
     c: Tuple[float, float]
+    is_wall_sum: bool = False
 
 
 def _piece(det: _Det) -> _Piece:
@@ -319,6 +322,7 @@ def _collect(result: Mapping[str, Any], cfg: EvalConfig, warnings: List[str], im
                 if new_type != dtype:
                     warnings.append(f"{dtype}长宽比 {aspect:.1f}，按标准改判为{new_type}")
                     dtype = new_type
+            conf_f = float(conf) if isinstance(conf, (int, float)) else None
             if subs:
                 if len(subs) > 1:
                     warnings.append(f"圆形缺陷框（{(box_t[2] - box_t[0]) * px:.1f}×{(box_t[3] - box_t[1]) * px:.1f}mm）"
@@ -328,7 +332,8 @@ def _collect(result: Mapping[str, Any], cfg: EvalConfig, warnings: List[str], im
                     dets.append(_Det(ROUND, sb, max(sw, sh) * px, roi_i, axis,
                                      tuple(v * px for v in axis_span(sb, axis)),
                                      tuple(v * px for v in axis_span(sb, cross_axis(axis))),
-                                     aspect_ratio=round(max(sw, sh) / max(min(sw, sh), 1.0), 2)))
+                                     aspect_ratio=round(max(sw, sh) / max(min(sw, sh), 1.0), 2),
+                                     conf=conf_f))
                 continue
             length_mm = defect_length_px(box_t, d.get("polygon"), straight=(dtype == CRACK)) * px
             if dtype == ROUND and cfg.round_diameter_scale != 1.0:
@@ -336,7 +341,7 @@ def _collect(result: Mapping[str, Any], cfg: EvalConfig, warnings: List[str], im
                 length_mm = length_mm * eff_scale
             a = tuple(v * px for v in axis_span(box_t, axis))
             c = tuple(v * px for v in axis_span(box_t, cross_axis(axis)))
-            dets.append(_Det(dtype, box_t, length_mm, roi_i, axis, a, c, aspect_ratio=round(aspect, 2)))
+            dets.append(_Det(dtype, box_t, length_mm, roi_i, axis, a, c, aspect_ratio=round(aspect, 2), conf=conf_f))
     return dets
 
 
@@ -347,6 +352,34 @@ def _union_length(spans: Iterable[Tuple[float, float]]) -> float:
             total += e - max(s, end)
             end = e
     return total
+
+
+def _merge_small_pipe_opposite_walls(pieces: List[_Piece], band_mm: float,
+                                     length_mode: str = "envelope") -> List[_Piece]:
+    """竞赛规则第 9 条图 b：小径管双壁双影椭圆上下两壁（垂直方向不共线）同时检出同类线性/根部缺陷时，
+    将上下两壁水平测量的直线长度累加为 L1 + L2，并按最左边缘记录为一条缺陷。"""
+    if len(pieces) < 2:
+        return pieces
+    by_group: Dict[Tuple[int, str], List[_Piece]] = {}
+    for p in pieces:
+        by_group.setdefault((p.roi, p.dtype), []).append(p)
+    out: List[_Piece] = []
+    for (_, dtype), group in by_group.items():
+        bands = _bands(group, band_mm)
+        if len(bands) >= 2:
+            all_members: List[_Det] = []
+            total_len = 0.0
+            for p in group:
+                plen = (_union_length(m.a for m in p.members)
+                        if (len(p.members) > 1 and length_mode == "sum") else p.length_mm)
+                total_len += plen
+                all_members.extend(p.members)
+            a_u = (min(p.a[0] for p in group), max(p.a[1] for p in group))
+            c_u = (min(p.c[0] for p in group), max(p.c[1] for p in group))
+            out.append(_Piece(dtype, all_members, total_len, group[0].roi, a_u, c_u, is_wall_sum=True))
+        else:
+            out.extend(group)
+    return out
 
 
 def _round_windows(pores: List[Tuple[_Det, int, float]], strips: List[_Piece],
@@ -424,12 +457,14 @@ def evaluate_image(result: Mapping[str, Any], spec: Union[std.WeldSpec, str, int
         bbox = [min(b[0] for b in boxes), min(b[1] for b in boxes),
                 max(b[2] for b in boxes), max(b[3] for b in boxes)]
         ar = members[0].aspect_ratio if len(members) == 1 else None
+        confs = [m.conf for m in members if m.conf is not None]
+        max_conf = round(max(confs), 4) if confs else None
         r_len = round(length, 2) if (spec.is_small_pipe and length is not None) else (round(length, 1) if length is not None else None)
         return DefectRecord(
             defect_type=dtype, x_px=int(round(x_px)), x_mm=round(x_px * cfg.pixel_size_mm, 2),
             quantity=quantity, grade=grade, grade_label=std.grade_label(grade),
             length_mm=r_len, points=points,
-            aspect_ratio=ar,
+            aspect_ratio=ar, confidence=max_conf,
             member_count=len(members), roi_index=members[0].roi,
             bbox_original=[round(v, 1) for v in bbox],
         )
@@ -455,11 +490,15 @@ def evaluate_image(result: Mapping[str, Any], spec: Union[std.WeldSpec, str, int
 
     for dtype in (CRACK, LACK_OF_FUSION, LACK_OF_PENETRATION):
         pieces = [_piece(d) for d in dets if d.dtype == dtype and not (dtype == CRACK and d in transverse)]
-        for p in _merge_collinear(pieces, band_mm, lambda m, q: cfg.intermittent_merge_gap_mm):
+        collinear_pieces = _merge_collinear(pieces, band_mm, lambda m, q: cfg.intermittent_merge_gap_mm)
+        if spec.is_small_pipe:
+            collinear_pieces = _merge_small_pipe_opposite_walls(
+                collinear_pieces, band_mm, cfg.intermittent_length_mode)
+        for p in collinear_pieces:
             length = p.length_mm
-            if len(p.members) > 1 and cfg.intermittent_length_mode == "sum":
+            if len(p.members) > 1 and not p.is_wall_sum and cfg.intermittent_length_mode == "sum":
                 length = _union_length(m.a for m in p.members)
-            if cfg.small_pipe_arc_expand and spec.is_small_pipe:
+            if cfg.small_pipe_arc_expand and spec.is_small_pipe and not p.is_wall_sum:
                 length = std.small_pipe_defect_length_mm(length, spec)
             records.append(make_record(dtype, p.members, _fmt_mm(length), 4, length=length))
     if any(r.defect_type in FATAL_TYPES for r in records):
@@ -500,6 +539,13 @@ def evaluate_image(result: Mapping[str, Any], spec: Union[std.WeldSpec, str, int
             qty = f"{_fmt_mm(strip_len)}{cfg.quantity_separator}{best.points}"
             records.append(make_record(COMPREHENSIVE, members, qty, comp_g, length=strip_len, points=best.points))
             absorbed = {id(s) for s in best.strips}
+            # 若焊缝其他位置存在等级严格高于混合窗口的纯圆形密集缺陷，同步保留以避免丢掉决定整图等级的主缺陷
+            best_pore_ids = {id(p[0]) for p in best.pores}
+            worst_pore_ids = {id(p[0]) for p in worst_round.pores}
+            if worst_round.grade > comp_g and not (worst_pore_ids <= best_pore_ids):
+                records.append(make_record(ROUND, worst_round.counted or [p[0] for p in worst_round.pores],
+                                           str(worst_round.points),
+                                           worst_round.grade, points=worst_round.points))
         else:
             if worst_round.ignored_count > cfg.ignored_round_max_count:
                 warnings.append(f"评定区内不计点数缺陷 {worst_round.ignored_count} 个（>"
@@ -524,6 +570,8 @@ def evaluate_image(result: Mapping[str, Any], spec: Union[std.WeldSpec, str, int
     # 同类重叠/相接的检测框（切片拼接残留）合并为一个缺陷，避免长度重复计算
     roots = [p for dtype in (ROOT_CONCAVE, ROOT_UNDERCUT)
              for p in _merge_collinear([_piece(d) for d in dets if d.dtype == dtype], band_mm, lambda m, q: 0.0)]
+    if spec.is_small_pipe and roots:
+        roots = _merge_small_pipe_opposite_walls(roots, band_mm, cfg.intermittent_length_mode)
     if roots:
         if spec.is_pipe:
             limit_iii = cfg.pipe_root_length_limit_iii_mm

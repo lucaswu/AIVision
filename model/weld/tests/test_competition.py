@@ -831,6 +831,104 @@ class FarainClientAndCraftTest(unittest.TestCase):
         self.assertEqual(item["ListDefect"][0]["Idx"], 2)  # 2: 未熔合
         self.assertEqual(item["ListDefect"][0]["XZuoBiao"], "322.24")
 
+    def test_rule_alignment_and_anti_overfit_guards(self):
+        from competition.client import (
+            build_submit_item,
+            calibrate_defect_records,
+            recompute_overall_grade,
+            select_primary_defects,
+        )
+
+        # 1. 高置信度厚板根部未焊透保留原判，不被一刀切篡改为未熔合
+        hi_lop = [{"defect_type": "未焊透", "aspect_ratio": 12.0, "length_mm": 35.0,
+                   "confidence": 0.72, "grade": 4, "x_mm": 50.0}]
+        cal_hi = calibrate_defect_records(hi_lop, spec="20")
+        self.assertEqual(cal_hi[0]["defect_type"], "未焊透")
+
+        # 2. 管道上两段真实细长裂纹不会被合并篡改为条形缺陷；不共线的异侧条渣不会误合并
+        pipe_cracks = [
+            {"defect_type": "裂纹", "aspect_ratio": 6.0, "length_mm": 10.0, "grade": 4, "x_mm": 20.0,
+             "bbox_original": [472.4, 200.0, 708.6, 204.0]},
+            {"defect_type": "裂纹", "aspect_ratio": 6.0, "length_mm": 10.0, "grade": 4, "x_mm": 35.0,
+             "bbox_original": [826.8, 200.0, 1063.0, 204.0]},
+        ]
+        cal_cracks = calibrate_defect_records(pipe_cracks, spec="219*7")
+        self.assertEqual(len(cal_cracks), 2)
+        self.assertTrue(all(r["defect_type"] == "裂纹" for r in cal_cracks))
+
+        non_collinear_strips = [
+            {"defect_type": "条形缺陷", "aspect_ratio": 4.0, "length_mm": 6.0, "grade": 3, "x_mm": 20.0,
+             "bbox_original": [472.4, 100.0, 614.2, 110.0]},
+            {"defect_type": "条形缺陷", "aspect_ratio": 4.0, "length_mm": 6.0, "grade": 3, "x_mm": 28.0,
+             "bbox_original": [661.4, 400.0, 803.2, 410.0]},  # 垂直焊缝方向相距 ~12mm > 4mm
+        ]
+        self.assertEqual(len(calibrate_defect_records(non_collinear_strips, spec="16")), 2)
+
+        # 3. 2D 真实包络框轴向跨度合并（消除斜对角线长度直接叠加导致的虚假拉长）
+        diag_pair = [
+            {"defect_type": "未焊透", "aspect_ratio": 3.79, "length_mm": 5.62, "grade": 4, "x_mm": 47.46,
+             "bbox_original": [882.6, 1121.1, 917.7, 1253.9]},
+            {"defect_type": "裂纹", "aspect_ratio": 1.66, "length_mm": 7.41, "grade": 4, "x_mm": 56.41,
+             "bbox_original": [713.1, 1332.5, 863.0, 1422.9]},
+        ]
+        cal_diag = calibrate_defect_records(diag_pair, spec="168*7", pixel_size_mm=0.042333)
+        self.assertEqual(len(cal_diag), 1)
+        self.assertEqual(cal_diag[0]["defect_type"], "条形缺陷")
+        self.assertAlmostEqual(cal_diag[0]["length_mm"], 12.78, places=1)
+        self.assertEqual(cal_diag[0]["grade"], 4)
+
+        # 4. 校准改判后整图等级同步重算（伪裂纹改判为短条渣 II 级后，PingJiIdx 同步降为 2）
+        ev_regrade = {
+            "image_name": "99999.dcm",
+            "grade": 4,
+            "spec": "20",
+            "records": [
+                {"defect_type": "裂纹", "aspect_ratio": 2.2, "length_mm": 5.5, "grade": 4, "x_mm": 40.0},
+            ],
+        }
+        regraded_item = build_submit_item(ev_regrade, primary_only=True, calibrate_defects=True)
+        self.assertEqual(regraded_item["ListDefect"][0]["Idx"], 4)  # 条形缺陷
+        self.assertEqual(regraded_item["PingJiIdx"], 2)            # 5.5mm <= 20/3=6.67mm -> II级
+
+        # 2026 规则第 9 条：大中径管根部内凹 <= 100mm 按长度评定为 II 级（不计深度）
+        pipe_root = calibrate_defect_records(
+            [{"defect_type": "根部内凹", "length_mm": 15.9, "grade": 4, "x_mm": 39.95}],
+            spec="219*7",
+        )
+        self.assertEqual(recompute_overall_grade(pipe_root), 2)
+
+        # 5. 竞赛规则第 6 条：同等级下“综合评级”优先于单独的“条形缺陷”
+        comp_vs_strip = [
+            {"defect_type": "条形缺陷", "length_mm": 12.0, "grade": 3, "x_mm": 10.0},
+            {"defect_type": "综合评级", "length_mm": 5.0, "points": 4, "grade": 3, "x_mm": 80.0},
+        ]
+        chosen = select_primary_defects(comp_vs_strip, grade=3, max_count=1)
+        self.assertEqual(chosen[0]["defect_type"], "综合评级")
+
+    def test_small_pipe_rule9_fig_b_and_mixed_worst_round(self):
+        # 1. 竞赛规则第 9 条图 b：小径管椭圆上下两壁（垂直方向相距 20mm）同类未焊透直线长度累加 L1 + L2
+        res_fig_b = result([
+            det("未焊透", 30.0, 10.0, 42.0, 11.0),  # 上壁 L1 = 12mm
+            det("未焊透", 35.0, 30.0, 50.0, 31.0),  # 下壁 L2 = 15mm
+        ])
+        ev_b = evaluate_image(res_fig_b, "Φ60×4")
+        self.assertEqual(len(ev_b.records), 1)
+        self.assertEqual(ev_b.records[0].defect_type, "未焊透")
+        self.assertAlmostEqual(ev_b.records[0].x_mm, 30.0, places=1)
+        self.assertAlmostEqual(ev_b.records[0].length_mm, 27.0, places=1)
+
+        # 2. 当一处为低等级混合窗口（II 级综合评级），另一处存在更高等级纯圆形密集气孔（IV 级）时，不漏报 IV 级气孔
+        dets = [
+            det("圆形缺陷", 20.0, 20.0, 21.0, 21.0),   # T=20: d=1.0 -> 1点 (I级)
+            det("条形缺陷", 22.0, 20.0, 26.0, 21.0),   # 4mm -> II级; 综合 = 1+2-1 = II级
+            det("圆形缺陷", 150.0, 20.0, 162.0, 32.0), # d=12mm > 0.5T=10mm -> IV级纯圆形缺陷
+        ]
+        ev_mix = evaluate_image(result(dets), "20")
+        self.assertEqual(ev_mix.grade, 4)
+        types_and_grades = {(r.defect_type, r.grade) for r in ev_mix.records}
+        self.assertIn(("圆形缺陷", 4), types_and_grades)
+        self.assertIn(("综合评级", 2), types_and_grades)
+
 
 if __name__ == "__main__":
     unittest.main()

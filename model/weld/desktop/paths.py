@@ -8,9 +8,20 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Dict, Optional
 
-# model/weld —— run_inference_pipeline.py 所在目录
-APP_DIR = Path(__file__).resolve().parents[1]
-IQIDDET_DIR = APP_DIR / "IQIDDET"
+# model/weld —— run_inference_pipeline.py 所在目录（兼容 PyInstaller 打包目录结构）
+if getattr(sys, "frozen", False):
+    EXE_DIR = Path(sys.executable).resolve().parent
+    INTERNAL_DIR = Path(getattr(sys, "_MEIPASS", EXE_DIR / "_internal")).resolve()
+    APP_DIR = EXE_DIR if (EXE_DIR / "run_inference_pipeline.py").exists() else INTERNAL_DIR
+else:
+    EXE_DIR = Path(__file__).resolve().parents[1]
+    INTERNAL_DIR = EXE_DIR
+    APP_DIR = EXE_DIR
+
+if os.environ.get("AIVISION_IQIDDET_DIR"):
+    IQIDDET_DIR = Path(os.environ["AIVISION_IQIDDET_DIR"])
+else:
+    IQIDDET_DIR = EXE_DIR / "IQIDDET" if (EXE_DIR / "IQIDDET").exists() else APP_DIR / "IQIDDET"
 
 # 与 run_inference_pipeline.py 的 SUPPORTED_IMAGE_EXTS 保持一致（有测试校验）
 SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".dcm", ".dicom", ".dic", ".diconde")
@@ -47,7 +58,11 @@ def engine_cache_dir() -> Path:
 
 
 def weights_dir() -> Path:
-    return Path(os.environ.get("AIVISION_WEIGHTS_DIR") or APP_DIR / "weight")
+    if os.environ.get("AIVISION_WEIGHTS_DIR"):
+        return Path(os.environ["AIVISION_WEIGHTS_DIR"])
+    if (EXE_DIR / "weight").exists():
+        return EXE_DIR / "weight"
+    return APP_DIR / "weight"
 
 
 def _first_existing(*candidates: Path) -> Path:
@@ -89,7 +104,12 @@ class ModelPaths:
             fclip_config=str(iqi / "fclip_config.yaml"),
             fclip_params=str(IQIDDET_DIR / "params.yaml"),
             ocr_det_model_dir=str(iqi / "PP-OCRv5_server_det"),
-            ocr_rec_model_dir=str(iqi / "OCR_rec_inference_best_accuracy0325"),
+            ocr_rec_model_dir=str(
+                _first_existing(
+                    iqi / "OCR_rec_inference_best_accuracy0325",
+                    iqi / "OCR_rec_inference_best_accuracy",
+                )
+            ),
             ocr_orientation_model=str(iqi / "ocr_orientation_model.pth"),
         )
 
@@ -102,7 +122,9 @@ class ModelPaths:
         for f in fields(cls):
             value = (data or {}).get(f.name)
             if value:
-                setattr(merged, f.name, str(value))
+                default_val = getattr(merged, f.name)
+                if Path(value).exists() or not Path(default_val).exists():
+                    setattr(merged, f.name, str(value))
         return merged
 
     def missing(self) -> Dict[str, str]:

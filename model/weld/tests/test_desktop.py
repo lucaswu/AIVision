@@ -124,7 +124,7 @@ class MainWindowSummaryTest(unittest.TestCase):
         from desktop.engine import ImageOutcome, RunSummary
         from desktop.ui.main_window import MainWindow
 
-        win = MainWindow()
+        win = MainWindow(preload_models=False)
         self.assertFalse(win.table.horizontalHeader().isSectionHidden(0))
         # Check summary reset state
         self.assertIn("就绪", win.summary_detail_label.text())
@@ -162,6 +162,77 @@ class MainWindowSummaryTest(unittest.TestCase):
         self.assertIn("已成功（服务端已接收提交", text_no_score)
 
         win.close()
+
+    def test_startup_triggers_background_preload(self):
+        from unittest.mock import MagicMock, patch
+        from desktop.engine import GpuInfo
+        from desktop.ui.main_window import MainWindow
+
+        win = MainWindow(preload_models=True)
+        win._closing = False
+        # 模拟引擎就绪，验证会自动触发后台预加载并更新顶部状态提示
+        fake_engine = MagicMock()
+        fake_gpu = GpuInfo(available=True, name="Mock RTX", total_mb=8192)
+        with patch.object(win, "_start_preload") as mock_preload:
+            win._on_engine_ready(fake_engine, fake_gpu)
+            mock_preload.assert_called_once()
+        self.assertIn("Mock RTX", win.gpu_banner.text())
+
+        win._on_preload_done(True)
+        self.assertIn("模型已就绪", win.gpu_banner.text())
+        self.assertEqual(win.status_label.text(), "模型已就绪")
+        win.close()
+
+
+class EnginePreloadTest(unittest.TestCase):
+    def test_preload_caches_bundle_for_subsequent_calls(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+        from desktop.engine import InferenceEngine, RunConfig
+
+        engine = InferenceEngine(log=lambda _m: None)
+        load_calls = 0
+
+        def fake_load_module():
+            nonlocal load_calls
+            return SimpleNamespace(
+                build_roi_detector=lambda _a: object(),
+                FontRenderer=lambda **kw: object(),
+                WeldOrientationCorrector=lambda **kw: object(),
+                WeldSeamLocator=lambda **kw: object(),
+                WeldDefectPositionDetector=lambda **kw: object(),
+                InferencePipelineRunner=lambda **kw: _count_and_return(kw),
+                _IQI_AVAILABLE=False,
+            )
+
+        def _count_and_return(kw):
+            nonlocal load_calls
+            time.sleep(0.05)
+            load_calls += 1
+            return SimpleNamespace(**kw)
+
+        engine._load_pipeline_module = fake_load_module
+        cfg = RunConfig(inputs=["."], output_dir=".", enable_competition=True, competition_fast=True,
+                        enable_correction=False, device="cpu")
+        self.assertFalse(engine.is_bundle_ready(cfg))
+
+        # 两个并发调用应由 _bundle_lock 串行保护，且模型只加载一次
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(engine.preload(cfg))),
+            threading.Thread(target=lambda: results.append(engine.preload(cfg))),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(results, [True, True])
+        self.assertEqual(load_calls, 1)
+        self.assertTrue(engine.is_bundle_ready(cfg))
+        engine.close()
+        self.assertFalse(engine.is_bundle_ready(cfg))
 
 
 if __name__ == "__main__":

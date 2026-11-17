@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -154,12 +155,18 @@ class _LineSink:
 class InferenceEngine:
     def __init__(self, log: Optional[LogFn] = None):
         # 默认写到进程原始 stdout：run() 会重定向 sys.stdout 到本引擎的日志流，
-        # 若这里再 print 就会递归。
+        # 若这里再 print 就会递归。在打包 console=False 下 sys.__stdout__ 可能为 None。
         real_stdout = sys.__stdout__
-        self._log = log or (lambda s: (real_stdout.write(s + "\n"), real_stdout.flush()))
+        if log is not None:
+            self._log = log
+        elif real_stdout is not None and hasattr(real_stdout, "write"):
+            self._log = lambda s: (real_stdout.write(s + "\n"), real_stdout.flush())
+        else:
+            self._log = lambda s: None
         self._rip = None
         self._bundle: Optional[Dict[str, Any]] = None
         self._signature: Optional[Tuple[Any, ...]] = None
+        self._bundle_lock = threading.Lock()
         self._gpu = detect_gpu()
 
     # -- 基础 --
@@ -180,6 +187,26 @@ class InferenceEngine:
         # 桌面版默认不启用 TensorRT（Windows 下未验证）；可用环境变量显式打开
         os.environ.setdefault("INFERENCE_USE_TENSORRT", "false")
         os.environ.setdefault("TRT_ENGINE_CACHE_DIR", str(paths.engine_cache_dir()))
+
+        # 兜底保护：若打包环境下任何 @torch.jit.script 装饰器因找不到 .py 源码报 OSError，退回原函数运行
+        try:
+            import torch.jit
+
+            if not getattr(torch.jit.script, "_aivision_safe_wrapped", False):
+                _orig_jit_script = torch.jit.script
+
+                def _safe_jit_script(obj, *args, **kwargs):
+                    try:
+                        return _orig_jit_script(obj, *args, **kwargs)
+                    except OSError as exc:
+                        if "Can't get source" in str(exc) or "source access" in str(exc):
+                            return obj
+                        raise
+
+                _safe_jit_script._aivision_safe_wrapped = True
+                torch.jit.script = _safe_jit_script
+        except Exception:
+            pass
 
         root = str(paths.APP_DIR)
         while root in sys.path:
@@ -250,10 +277,14 @@ class InferenceEngine:
 
     # -- 模型 bundle（常驻复用）--
     def _ensure_bundle(self, args: argparse.Namespace) -> Dict[str, Any]:
+        with self._bundle_lock:
+            return self._ensure_bundle_locked(args)
+
+    def _ensure_bundle_locked(self, args: argparse.Namespace) -> Dict[str, Any]:
         sig = self._signature_of(args)
         if self._bundle is not None and sig == self._signature:
             return self._bundle
-        self._release_bundle()
+        self._release_bundle_locked()
         rip = self._load_pipeline_module()
         self.log("[引擎] 正在加载模型…")
 
@@ -309,6 +340,10 @@ class InferenceEngine:
         return self._bundle
 
     def _release_bundle(self) -> None:
+        with self._bundle_lock:
+            self._release_bundle_locked()
+
+    def _release_bundle_locked(self) -> None:
         bundle, self._bundle, self._signature = self._bundle, None, None
         if bundle and bundle.get("iqi") is not None:
             try:
@@ -318,6 +353,27 @@ class InferenceEngine:
 
     def close(self) -> None:
         self._release_bundle()
+
+    def is_bundle_ready(self, cfg: RunConfig) -> bool:
+        args = self._build_args(cfg, Path(cfg.output_dir or "."), Path("preload_input_files.txt"))
+        return self._bundle is not None and self._signature_of(args) == self._signature
+
+    def preload(self, cfg: RunConfig, should_cancel: Optional[CancelFn] = None) -> bool:
+        """后台预加载推理模型（与 run 共享线程锁与缓存，避免重复加载）。"""
+        cancelled = should_cancel or (lambda: False)
+        if cancelled():
+            return False
+        args = self._build_args(cfg, Path(cfg.output_dir or "."), Path("preload_input_files.txt"))
+        with self._bundle_lock:
+            if cancelled():
+                return False
+            if self._bundle is not None and self._signature_of(args) == self._signature:
+                return True
+            sink = _LineSink(self.log)
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):  # type: ignore[arg-type]
+                self._ensure_bundle_locked(args)
+            sink.flush()
+            return True
 
     # -- 主流程 --
     def run(
@@ -353,8 +409,10 @@ class InferenceEngine:
 
         progress(0, total, "", "initializing")
         sink = _LineSink(self.log)
+        with self._bundle_lock:
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):  # type: ignore[arg-type]
+                bundle = self._ensure_bundle_locked(args)
         with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):  # type: ignore[arg-type]
-            bundle = self._ensure_bundle(args)
             summary = self._run_items(cfg, args, bundle, items, out_dir, progress, on_result, cancelled, started)
         sink.flush()
         return summary
@@ -585,8 +643,12 @@ class InferenceEngine:
         data = evaluation.to_dict()
         records = list(data.get("records") or [])
         if getattr(cfg, "competition_calibrate_defects", True) and records:
-            from competition.client import calibrate_defect_records
-            records = calibrate_defect_records(records, spec=spec)
+            from competition.client import calibrate_defect_records, recompute_overall_grade
+            from competition.standards import grade_label
+            records = calibrate_defect_records(records, spec=spec, pixel_size_mm=eval_cfg.pixel_size_mm)
+            new_grade = recompute_overall_grade(records)
+            data["grade"] = new_grade
+            data["grade_label"] = grade_label(new_grade)
         if getattr(cfg, "competition_primary_defect_only", True) and records:
             from competition.client import select_primary_defects
             raw_grade = data.get("grade", 1)

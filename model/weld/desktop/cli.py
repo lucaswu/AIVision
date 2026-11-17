@@ -72,6 +72,8 @@ def main(argv=None) -> int:
                    help="断续缺陷合并后的长度：envelope 含间隔 / sum 各段之和")
     p.add_argument("--report-plate-root", action="store_true",
                    help="板焊缝（第 6 章）上检出的根部内凹/咬边也填报（默认不填报）")
+    p.add_argument("--round-scale", type=float, default=0.42,
+                   help="圆形缺陷长径折减比例（默认 0.42，与桌面界面一致）")
     p.add_argument("--no-fast", action="store_true", help="竞赛评定时不关闭 IQI/位置检测/灰度值")
     p.add_argument("--man-machine", action="store_true",
                    help="指定为人机大战赛项（自动推断工艺三属性；未指定时默认缺陷识别，三项填 -1）")
@@ -97,6 +99,7 @@ def main(argv=None) -> int:
         competition_split_pores=a.split_pores, competition_merge_gap_mm=a.merge_gap,
         competition_intermittent_length=a.intermittent_length,
         competition_plate_root="report" if a.report_plate_root else "drop",
+        competition_round_scale=a.round_scale,
         student_name=a.student_name, student_password=a.exam_id, changci=a.changci,
         submit_farain_online=a.submit_online, submit_farain_url=a.submit_url,
     )

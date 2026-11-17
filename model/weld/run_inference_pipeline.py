@@ -38,7 +38,29 @@ def _patch_torch_load_for_legacy_checkpoints() -> None:
     torch.load = legacy_load
 
 
+def _patch_torch_jit_script_for_frozen() -> None:
+    """Fallback to eager Python function if TorchScript cannot access .py source in frozen builds."""
+    try:
+        if getattr(torch.jit.script, "_aivision_safe_wrapped", False):
+            return
+        orig_script = torch.jit.script
+
+        def safe_script(obj, *args, **kwargs):
+            try:
+                return orig_script(obj, *args, **kwargs)
+            except OSError as exc:
+                if "Can't get source" in str(exc) or "source access" in str(exc):
+                    return obj
+                raise
+
+        safe_script._aivision_safe_wrapped = True
+        torch.jit.script = safe_script
+    except Exception:
+        pass
+
+
 _patch_torch_load_for_legacy_checkpoints()
+_patch_torch_jit_script_for_frozen()
 
 # Globally disable SSL verification for local dev
 os.environ['CURL_CA_BUNDLE'] = ''
@@ -60,12 +82,37 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
+import utils as _weld_utils  # noqa: E402
+if not hasattr(_weld_utils, "create_directory_structure"):
+    import importlib.util as _ilu  # noqa: E402
+
+    _dm_path = PROJECT_ROOT / "utils" / "dataset_management.py"
+    if _dm_path.exists():
+        _dm_spec = _ilu.spec_from_file_location("utils.dataset_management", _dm_path)
+        if _dm_spec and _dm_spec.loader:
+            _dm_mod = _ilu.module_from_spec(_dm_spec)
+            sys.modules["utils.dataset_management"] = _dm_mod
+            _dm_spec.loader.exec_module(_dm_mod)
+            for _k in dir(_dm_mod):
+                if not _k.startswith("_"):
+                    setattr(_weld_utils, _k, getattr(_dm_mod, _k))
+
 DEBUG_STEP = False
 
 from convert.pj.yolo_roi_extractor import WeldROIDetector  # noqa: E402
 from utils import cv_io  # noqa: E402
 from utils.pipeline_utils import FontRenderer, ensure_color, load_image, normalize_input_image  # noqa: E402
 from utils import detection_pipeline as rfdet_pipeline  # noqa: E402
+try:
+    import rfdetr.models.lwdetr as _lwdetr
+    import rfdetr.models.matcher as _matcher
+
+    if not hasattr(_lwdetr, "batch_dice_loss"):
+        _lwdetr.batch_dice_loss = getattr(
+            _matcher, "batch_dice_loss_jit", getattr(_lwdetr, "dice_loss_jit", None)
+        )
+except Exception:
+    pass
 from utils.weld_correction import WeldOrientationCorrector  # noqa: E402
 from utils.weld_locaiont_0 import WeldSeamLocator, DEFAULT_LOCATION_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc0  # noqa: E402
 from utils.weld_locaiont_1 import WeldDefectPositionDetector, DEFAULT_LOCATION1_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc1  # noqa: E402

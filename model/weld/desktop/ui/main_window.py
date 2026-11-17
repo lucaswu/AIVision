@@ -16,7 +16,7 @@ from .. import paths
 from ..engine import GpuInfo, ImageOutcome, InferenceEngine, RunConfig, RunSummary
 from ..inputs import collect_inputs
 from ..settings import UiSettings
-from ..worker import EngineProbe, InferenceWorker
+from ..worker import EngineProbe, InferenceWorker, ModelPreloadWorker
 from .image_viewer import ImageViewer
 from .model_dialog import ModelDialog
 
@@ -80,7 +80,7 @@ def competition_cells(ev: Optional[Dict]) -> List[str]:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, preload_models: bool = True):
         super().__init__()
         self.setWindowTitle("AIVision 焊缝检测（桌面版）")
         self.resize(1360, 860)
@@ -91,6 +91,9 @@ class MainWindow(QMainWindow):
         self._gpu: Optional[GpuInfo] = None
         self._worker: Optional[InferenceWorker] = None
         self._probe: Optional[EngineProbe] = None
+        self._preload_worker: Optional[ModelPreloadWorker] = None
+        self._preload_models = preload_models
+        self._closing = False
         self._inputs: List[str] = list(self._settings.inputs)
         self._outcomes: Dict[int, ImageOutcome] = {}
         self._last_output: Optional[str] = None
@@ -459,6 +462,38 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------- GPU/引擎 ----
+    def _gpu_banner_text(self) -> str:
+        if self._gpu is None:
+            return "正在检测 GPU…"
+        if self._gpu.available:
+            return f"GPU：{self._gpu.name}（{self._gpu.total_mb} MB）"
+        return f"⚠ {self._gpu.message}"
+
+    def _build_run_config(self, s: UiSettings, output_dir: str = "") -> RunConfig:
+        return RunConfig(
+            inputs=s.inputs, output_dir=output_dir or s.output_dir, recursive=s.recursive, mode=s.mode, device=s.device,
+            primary_conf=s.primary_conf, wide_slice=s.wide_slice,
+            enable_correction=s.enable_correction,
+            enable_location=s.enable_location, location_conf=s.location_conf,
+            enable_location2=s.enable_location2, location2_conf=s.location2_conf,
+            enable_iqi=s.enable_iqi, save_annotated=s.save_annotated, models=self._models.to_dict(),
+            enable_competition=s.enable_competition,
+            competition_man_machine=s.competition_man_machine,
+            competition_default_spec=s.competition_default_spec,
+            competition_info_table=s.competition_info_table, competition_fast=s.competition_fast,
+            competition_deadline_min=s.competition_deadline_min,
+            competition_strict_pipe_table26=s.competition_strict_pipe_table26,
+            competition_split_pores=s.competition_split_pores, competition_merge_gap_mm=s.competition_merge_gap_mm,
+            competition_intermittent_length=s.competition_intermittent_length,
+            competition_plate_root="report" if (getattr(s, "competition_report_plate_root", False) or getattr(s, "competition_plate_root", "drop") == "report") else "drop",
+            competition_round_scale=getattr(s, "competition_round_scale", 0.42),
+            competition_small_pipe_arc_expand=getattr(s, "competition_small_pipe_arc_expand", True),
+            competition_primary_defect_only=getattr(s, "competition_primary_defect_only", True),
+            competition_calibrate_defects=getattr(s, "competition_calibrate_defects", True),
+            student_name=s.student_name, student_password=s.student_password, changci=s.changci,
+            submit_farain_online=s.submit_farain_online, submit_farain_url=s.submit_farain_url,
+        )
+
     def _start_probe(self) -> None:
         self._probe = EngineProbe(self)
         self._probe.ready.connect(self._on_engine_ready)
@@ -469,13 +504,66 @@ class MainWindow(QMainWindow):
         self._engine, self._gpu = engine, gpu
         if gpu.available:
             self.gpu_banner.setStyleSheet("background:#dafbe1;color:#1a7f37;padding:6px;border:1px solid #4ac26b;")
-            self.gpu_banner.setText(f"GPU：{gpu.name}（{gpu.total_mb} MB）")
         else:
             self.gpu_banner.setStyleSheet("background:#ffebe9;color:#cf222e;padding:6px;border:1px solid #ff8182;")
-            self.gpu_banner.setText(f"⚠ {gpu.message}")
             self.device_combo.setCurrentIndex(self.device_combo.findData("cpu"))
             self.device_combo.model().item(0).setEnabled(False)  # 禁用 GPU 选项
+        self.gpu_banner.setText(self._gpu_banner_text())
         self._update_start_enabled()
+        if self._preload_models and not self._closing:
+            self._start_preload()
+
+    def _start_preload(self) -> None:
+        if self._engine is None or self._closing:
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        if self._preload_worker is not None and self._preload_worker.isRunning():
+            return
+        model_map = self._models.to_dict()
+        missing = [k for k in ("roi_weights", "primary_weights") if not Path(model_map[k]).exists()]
+        if missing:
+            self._append_log("[引擎] 未找到必需模型权重，跳过后台预加载（请在「模型设置」中配置）")
+            return
+        cfg = self._build_run_config(self._collect_settings())
+        if self._engine.is_bundle_ready(cfg):
+            self.gpu_banner.setText(f"{self._gpu_banner_text()} ｜ 模型已就绪")
+            return
+        self.gpu_banner.setText(f"{self._gpu_banner_text()} ｜ 正在后台预加载模型…")
+        self.status_label.setText("正在后台预加载模型…")
+        self._append_log("[引擎] 启动后台模型预加载（可先选择文件与设置参数）…")
+        self._preload_worker = ModelPreloadWorker(self._engine, cfg, self)
+        self._preload_worker.log.connect(self._append_preload_log)
+        self._preload_worker.done.connect(self._on_preload_done)
+        self._preload_worker.failed.connect(self._on_preload_failed)
+        self._preload_worker.start()
+
+    def _append_preload_log(self, msg: str) -> None:
+        # 推理开始时由 InferenceWorker 接管日志信号，避免重复或覆盖
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._append_log(msg)
+
+    def _on_preload_done(self, loaded: bool) -> None:
+        if self._closing:
+            return
+        running = self._worker is not None and self._worker.isRunning()
+        if loaded:
+            self.gpu_banner.setText(f"{self._gpu_banner_text()} ｜ 模型已就绪")
+            if not running:
+                self.status_label.setText("模型已就绪")
+        elif not running:
+            self.gpu_banner.setText(self._gpu_banner_text())
+            self.status_label.setText("就绪")
+
+    def _on_preload_failed(self, msg: str) -> None:
+        if self._closing:
+            return
+        running = self._worker is not None and self._worker.isRunning()
+        self.gpu_banner.setText(self._gpu_banner_text())
+        if not running:
+            self.status_label.setText("模型预加载失败（开始时将重试）")
+            self._append_log(f"[警告] 后台模型预加载失败（将在点击开始时重试）: {msg}")
 
     def _on_engine_failed(self, msg: str) -> None:
         self.gpu_banner.setStyleSheet("background:#ffebe9;color:#cf222e;padding:6px;border:1px solid #ff8182;")
@@ -567,6 +655,8 @@ class MainWindow(QMainWindow):
         dlg = ModelDialog(self._models, self)
         if dlg.exec():
             self._models = dlg.result_paths()
+            if self._preload_models:
+                self._start_preload()
 
     def _open_output(self) -> None:
         if self._last_output:
@@ -584,29 +674,7 @@ class MainWindow(QMainWindow):
         s = self._collect_settings()
         if s.enable_competition and not self._competition_inputs(s):
             return
-        cfg = RunConfig(
-            inputs=s.inputs, output_dir=out, recursive=s.recursive, mode=s.mode, device=s.device,
-            primary_conf=s.primary_conf, wide_slice=s.wide_slice,
-            enable_correction=s.enable_correction,
-            enable_location=s.enable_location, location_conf=s.location_conf,
-            enable_location2=s.enable_location2, location2_conf=s.location2_conf,
-            enable_iqi=s.enable_iqi, save_annotated=s.save_annotated, models=self._models.to_dict(),
-            enable_competition=s.enable_competition,
-            competition_man_machine=s.competition_man_machine,
-            competition_default_spec=s.competition_default_spec,
-            competition_info_table=s.competition_info_table, competition_fast=s.competition_fast,
-            competition_deadline_min=s.competition_deadline_min,
-            competition_strict_pipe_table26=s.competition_strict_pipe_table26,
-            competition_split_pores=s.competition_split_pores, competition_merge_gap_mm=s.competition_merge_gap_mm,
-            competition_intermittent_length=s.competition_intermittent_length,
-            competition_plate_root="report" if (getattr(s, "competition_report_plate_root", False) or getattr(s, "competition_plate_root", "drop") == "report") else "drop",
-            competition_round_scale=getattr(s, "competition_round_scale", 0.42),
-            competition_small_pipe_arc_expand=getattr(s, "competition_small_pipe_arc_expand", True),
-            competition_primary_defect_only=getattr(s, "competition_primary_defect_only", True),
-            competition_calibrate_defects=getattr(s, "competition_calibrate_defects", True),
-            student_name=s.student_name, student_password=s.student_password, changci=s.changci,
-            submit_farain_online=s.submit_farain_online, submit_farain_url=s.submit_farain_url,
-        )
+        cfg = self._build_run_config(s, output_dir=out)
         missing = [k for k in ("roi_weights", "primary_weights") if not Path(self._models.to_dict()[k]).exists()]
         if missing:
             QMessageBox.warning(self, "模型缺失", "必需的模型文件不存在，请在「模型设置」中指定：\n" + "\n".join(
@@ -630,6 +698,8 @@ class MainWindow(QMainWindow):
         self.timing_label.setStyleSheet("")
         self._timing_timer.start()
         self._update_timing()
+        if self._preload_worker is not None and self._preload_worker.isRunning():
+            self._append_log("[引擎] 后台模型仍在加载中，完成后将立即开始推理…")
 
         self._worker = InferenceWorker(self._engine, cfg, self)
         self._worker.log.connect(self._append_log)
@@ -987,6 +1057,12 @@ class MainWindow(QMainWindow):
                 return
             self._worker.cancel()
             self._worker.wait(30000)
+        self._closing = True
+        if self._preload_worker is not None and self._preload_worker.isRunning():
+            self._preload_worker.cancel()
+            self._preload_worker.wait(30000)
+        if self._probe is not None and self._probe.isRunning():
+            self._probe.wait(10000)
         self._collect_settings().save()
         if self._engine is not None:
             self._engine.close()
