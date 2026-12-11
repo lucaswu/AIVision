@@ -15,6 +15,7 @@ import {
   Input,
   InputNumber,
   Select,
+  TreeSelect,
   Breadcrumb,
   List,
   Spin,
@@ -53,6 +54,12 @@ const { Title, Text } = Typography;
 const { Dragger } = Upload;
 const DEFAULT_DIRECTORY_SORT_ORDER = 99;
 const ROOT_DIRECTORY_PATH = "";
+const MAX_DIRECTORY_DEPTH = 10;
+const ROOT_PARENT_VALUE = "__root__";
+
+function getDirectoryDepth(path: string): number {
+  return path.split("/").filter(Boolean).length;
+}
 
 const FALLBACK_UPLOAD_CONFIG: UploadConfigResponse = {
   MaxFileSizeBytes: 200 * 1024 * 1024,
@@ -184,6 +191,9 @@ const FilesPage: React.FC<FilesPageProps> = ({
   });
   const [createDirectoryVisible, setCreateDirectoryVisible] = useState(false);
   const [createDirectoryName, setCreateDirectoryName] = useState("");
+  const [createParentId, setCreateParentId] = useState<string>(ROOT_PARENT_VALUE);
+  const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
+  const expandInitializedRef = useRef(false);
   const [createDirectorySortOrder, setCreateDirectorySortOrder] = useState<number>(DEFAULT_DIRECTORY_SORT_ORDER);
   const [creatingDirectory, setCreatingDirectory] = useState(false);
   const [editDirectoryVisible, setEditDirectoryVisible] = useState(false);
@@ -283,7 +293,10 @@ const FilesPage: React.FC<FilesPageProps> = ({
     });
   };
 
-  function handleOpenCreateDirectory() {
+  function handleOpenCreateDirectory(parentId?: string) {
+    const defaultParent =
+      parentId ?? getSelectedDirectoryId(selectedPath) ?? ROOT_PARENT_VALUE;
+    setCreateParentId(defaultParent);
     setCreateDirectoryVisible(true);
     setCreateDirectoryName("");
     setCreateDirectorySortOrder(DEFAULT_DIRECTORY_SORT_ORDER);
@@ -325,6 +338,21 @@ const FilesPage: React.FC<FilesPageProps> = ({
                 )}
                 {!isReadOnly && (
                   <span className="custom-tree-node-actions">
+                    <Tooltip
+                      title={
+                        getDirectoryDepth(node.Path) >= MAX_DIRECTORY_DEPTH
+                          ? `目录嵌套层级不能超过${MAX_DIRECTORY_DEPTH}层`
+                          : "新建子目录"
+                      }
+                    >
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<FolderAddOutlined />}
+                        disabled={getDirectoryDepth(node.Path) >= MAX_DIRECTORY_DEPTH}
+                        onClick={() => handleOpenCreateDirectory(node.Id)}
+                      />
+                    </Tooltip>
                     <Tooltip title="编辑目录">
                       <Button
                         type="text"
@@ -360,6 +388,37 @@ const FilesPage: React.FC<FilesPageProps> = ({
   const treeData = useMemo(() => {
     return convertToTreeData(allDirectories);
   }, [allDirectories, convertToTreeData]);
+
+  // 首次加载目录后默认全部展开
+  useEffect(() => {
+    if (!expandInitializedRef.current && allDirectories.length > 0) {
+      expandInitializedRef.current = true;
+      const keys: React.Key[] = [];
+      const walk = (nodes: FileTreeNode[]) =>
+        nodes.forEach((n) => {
+          if (n.Type === "directory") {
+            keys.push(n.Id);
+            if (n.Children) walk(n.Children);
+          }
+        });
+      walk(allDirectories);
+      setExpandedKeys(keys);
+    }
+  }, [allDirectories]);
+
+  // 新建目录弹窗中"创建位置"的树数据（超过层级上限的目录不可作为父目录）
+  const createParentTreeData = useMemo(() => {
+    const build = (nodes: FileTreeNode[]): any[] =>
+      sortDirectoryNodes(nodes.filter((n) => n.Type === "directory")).map((n) => ({
+        value: n.Id,
+        title: n.Name,
+        disabled: getDirectoryDepth(n.Path) >= MAX_DIRECTORY_DEPTH,
+        children: n.Children ? build(n.Children) : undefined,
+      }));
+    return [
+      { value: ROOT_PARENT_VALUE, title: "根目录", children: build(allDirectories) },
+    ];
+  }, [allDirectories, sortDirectoryNodes]);
 
   // 展平所有目录用于下拉选择
   const flattenedDirectories = useMemo(() => {
@@ -460,8 +519,15 @@ const FilesPage: React.FC<FilesPageProps> = ({
       await directoryAPI.createDirectory(projectId, {
         Name: directoryName,
         SortOrder: createDirectorySortOrder,
+        ParentDirectoryId:
+          createParentId === ROOT_PARENT_VALUE ? undefined : createParentId,
       });
       message.success("目录创建成功");
+      setCreateDirectoryVisible(false);
+      if (createParentId !== ROOT_PARENT_VALUE) {
+        const parentKey = createParentId;
+        setExpandedKeys((keys) => (keys.includes(parentKey) ? keys : [...keys, parentKey]));
+      }
       setCreateDirectoryName("");
       setCreateDirectorySortOrder(DEFAULT_DIRECTORY_SORT_ORDER);
       await refresh();
@@ -1141,7 +1207,7 @@ const FilesPage: React.FC<FilesPageProps> = ({
         <Space>
           {!isReadOnly && (
             <>
-              <Button icon={<PlusOutlined />} onClick={handleOpenCreateDirectory}>
+              <Button icon={<PlusOutlined />} onClick={() => handleOpenCreateDirectory()}>
                 新建目录
               </Button>
               <Button
@@ -1189,7 +1255,8 @@ const FilesPage: React.FC<FilesPageProps> = ({
               onSelect={handleTreeSelect}
               selectedKeys={selectedKeys}
               className="custom-file-tree"
-              defaultExpandAll
+              expandedKeys={expandedKeys}
+              onExpand={(keys) => setExpandedKeys(keys)}
             />
           </Card>
         </Col>
@@ -1258,6 +1325,16 @@ const FilesPage: React.FC<FilesPageProps> = ({
         centered
       >
         <Space direction="vertical" size={12} style={{ width: "100%", paddingTop: 8 }}>
+          <div>
+            <Text>创建位置：</Text>
+            <TreeSelect
+              style={{ width: "100%", marginTop: 8 }}
+              value={createParentId}
+              onChange={(value) => setCreateParentId(value)}
+              treeDefaultExpandAll
+              treeData={createParentTreeData}
+            />
+          </div>
           <div>
             <Text>请输入目录名称：</Text>
             <Input
