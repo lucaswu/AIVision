@@ -68,7 +68,49 @@ export interface Task {
   ProcessingEndTime?: string;
   TaskFiles?: TaskFile[];
   IsArchived?: boolean;
+  EndTime?: string;
+  /** 面向用户的失败说明和处理建议 */
+  ErrorMessage?: string;
+  /** 失败类别，见 TASK_ERROR_LABELS */
+  ErrorCode?: string;
 }
+
+// 任务失败详情
+export interface TaskFailedFile {
+  TaskFileId: string;
+  FileName: string;
+  LogicalPath: string;
+  ErrorMessage?: string;
+}
+
+export interface TaskFailure {
+  TaskId: string;
+  Status: string;
+  ErrorCode?: string;
+  ErrorMessage?: string;
+  ErrorDetail?: string;
+  TotalFiles: number;
+  CompletedFiles: number;
+  FailedFiles: number;
+  PendingFiles: number;
+  FailedFileList: TaskFailedFile[];
+}
+
+// 任务失败类别 -> 界面标签
+export const TASK_ERROR_LABELS: Record<string, string> = {
+  DISK_FULL: "磁盘空间不足",
+  INFERENCE_UNAVAILABLE: "推理服务不可用",
+  MODEL_NOT_READY: "模型未就绪",
+  INFERENCE_RESTARTED: "推理服务重启",
+  GPU_OOM: "显存不足",
+  SOURCE_FILE_MISSING: "原始文件缺失",
+  STORAGE_ERROR: "文件存储异常",
+  TIMEOUT: "推理超时",
+  INTERRUPTED: "服务重启中断",
+  FILES_FAILED: "部分底片失败",
+  NO_FILES: "任务无文件",
+  UNKNOWN: "未知错误",
+};
 
 // 报告接口定义
 export interface Report {

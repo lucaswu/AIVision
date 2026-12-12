@@ -35,6 +35,9 @@ class TaskServiceTest {
     @Mock
     private ProjectRepository projectRepository;
 
+    @Mock
+    private UserRepository userRepository;
+
     @InjectMocks
     private TaskService taskService;
 
@@ -60,7 +63,9 @@ class TaskServiceTest {
         task1.setUserId(userId);
         task1.setCreatedAt(LocalDateTime.now());
         task1.setUpdatedAt(LocalDateTime.now());
-        task1.setStatus(Task.Status.COMPLETED);
+        task1.setStatus(Task.Status.FAILED);
+        task1.setErrorCode("DISK_FULL");
+        task1.setErrorMessage("磁盘空间不足");
 
         when(taskRepository.findByProjectIdAndUserIdOrderByCreatedAtDesc(projectId, userId))
                 .thenReturn(Arrays.asList(task1));
@@ -75,6 +80,8 @@ class TaskServiceTest {
         TaskListResponse.TaskListItem item = response.getTasks().get(0);
         assertEquals("task-1", item.getId());
         assertEquals("Task 1", item.getName());
+        assertEquals("DISK_FULL", item.getErrorCode(), "列表需带出失败类别供界面展示");
+        assertEquals("磁盘空间不足", item.getErrorMessage());
         
         // TaskService does not populate taskFiles in list view
         assertNull(item.getTaskFiles());

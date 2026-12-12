@@ -157,6 +157,8 @@ CREATE TABLE IF NOT EXISTS task (
     progress INTEGER NOT NULL DEFAULT 0, -- (processed_files / total_files) * 100
     parallel_count INTEGER NOT NULL DEFAULT 10, -- 并行度配置
     error_message TEXT, -- 整体任务失败原因
+    error_code VARCHAR(64), -- 失败类别，如 DISK_FULL、INFERENCE_UNAVAILABLE、FILES_FAILED
+    error_detail TEXT, -- 原始错误与推理服务日志
     is_archived BOOLEAN NOT NULL DEFAULT FALSE,
     task_report TEXT,
     end_time TIMESTAMP,

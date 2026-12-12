@@ -232,7 +232,9 @@ erDiagram
 | failed_files | INTEGER | N | 0 | 失败数 |
 | progress | INTEGER | N | 0 | 进度 0–100，= processed / total × 100，由实体自动计算 |
 | parallel_count | INTEGER | N | 10 | 并行度 |
-| error_message | TEXT | Y | | 整体失败原因或推理服务错误日志（截断保留最后 60000 字符） |
+| error_message | TEXT | Y | | 面向用户的失败说明和处理建议 |
+| error_code | VARCHAR(64) | Y | | 失败类别：DISK_FULL / INFERENCE_UNAVAILABLE / MODEL_NOT_READY / INFERENCE_RESTARTED / GPU_OOM / SOURCE_FILE_MISSING / STORAGE_ERROR / TIMEOUT / INTERRUPTED / FILES_FAILED / NO_FILES / UNKNOWN |
+| error_detail | TEXT | Y | | 原始错误与推理服务日志（截断保留最后 60000 字符） |
 | is_archived | BOOLEAN | N | false | 是否归档 |
 | task_report | TEXT | Y | | **实际存放推理结果 JSON 文件的相对路径**（`result_<taskId>.json`），读取时从磁盘加载 |
 | end_time | TIMESTAMP | Y | | 结束时间 |
@@ -476,6 +478,7 @@ init SQL 定义了函数 `update_updated_at_column()`，并在以下表上建立
 | v7 | `v7_directory_sort_order.sql` | `directory.sort_order` |
 | v8 | `v8_upload_thumbnail_indexes.sql` | 上传幂等索引、缩略图轮询索引 |
 | v9 | `v9_weld_joint.sql` | `weld_joint` 表、`defect_record.weld_joint_id`，并把 `task_file.weld_id` 回填到 `weld_joint` |
+| v10 | `v10_task_error_code.sql` | `task.error_code`、`task.error_detail`：任务失败类别与原始错误详情 |
 
 - **新环境**：执行 init SQL，再启动应用，由 Hibernate 补齐其余表和字段。
 - **已有环境升级**：按版本号顺序执行尚未执行的 `vN` 脚本。脚本都使用 `IF NOT EXISTS`，可以重复执行。

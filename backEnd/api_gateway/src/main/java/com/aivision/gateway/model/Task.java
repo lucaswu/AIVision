@@ -55,6 +55,14 @@ public class Task {
     
     @Column(name = "error_message", columnDefinition = "TEXT")
     private String errorMessage;
+
+    /** 失败类别，取值见 TaskErrorCode，供前端区分展示 */
+    @Column(name = "error_code", length = 64)
+    private String errorCode;
+
+    /** 原始错误信息与推理服务日志，用于排查 */
+    @Column(name = "error_detail", columnDefinition = "TEXT")
+    private String errorDetail;
     
     @Column(name = "is_archived", nullable = false)
     private Boolean isArchived = false;
@@ -220,6 +228,22 @@ public class Task {
     public void setErrorMessage(String errorMessage) {
         this.errorMessage = errorMessage;
         this.updatedAt = LocalDateTime.now();
+    }
+
+    public String getErrorCode() {
+        return errorCode;
+    }
+
+    public void setErrorCode(String errorCode) {
+        this.errorCode = errorCode;
+    }
+
+    public String getErrorDetail() {
+        return errorDetail;
+    }
+
+    public void setErrorDetail(String errorDetail) {
+        this.errorDetail = errorDetail;
     }
     
     public Boolean getIsArchived() {

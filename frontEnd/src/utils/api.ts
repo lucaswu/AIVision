@@ -15,6 +15,7 @@ import {
   TaskStatus,
   FileTreeNode,
   TaskFile,
+  TaskFailure,
   UploadConfigResponse,
 } from "./data";
 
@@ -256,6 +257,17 @@ export const taskAPI = {
   restartTask: (taskId: string, projectId: string) => {
     return request<void>(`/api/v1/tasks/${taskId}/restart`, {
       method: "POST",
+      headers: { "project-id": projectId },
+    });
+  },
+  resumeTask: (taskId: string, projectId: string) => {
+    return request<void>(`/api/v1/tasks/${taskId}/resume`, {
+      method: "POST",
+      headers: { "project-id": projectId },
+    });
+  },
+  getTaskFailure: (taskId: string, projectId: string) => {
+    return request<TaskFailure>(`/api/v1/tasks/${taskId}/failure`, {
       headers: { "project-id": projectId },
     });
   },

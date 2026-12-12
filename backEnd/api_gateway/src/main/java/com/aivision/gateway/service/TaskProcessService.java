@@ -7,6 +7,7 @@ import com.aivision.gateway.model.TaskFile;
 import com.aivision.gateway.model.WeldJoint;
 import com.aivision.gateway.repository.DefectRecordRepository;
 import com.aivision.gateway.repository.DefectTypeRepository;
+import com.aivision.gateway.repository.FileRepository;
 import com.aivision.gateway.repository.TaskFileRepository;
 import com.aivision.gateway.repository.TaskRepository;
 import com.aivision.gateway.repository.WeldJointRepository;
@@ -25,10 +26,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 @Service
@@ -36,6 +35,7 @@ public class TaskProcessService {
     
     private static final Logger logger = LoggerFactory.getLogger(TaskProcessService.class);
     private static final int RUNNING_PROGRESS_BASELINE = 12;
+    private static final int DEFAULT_BATCH_SIZE = 50;
     private final ObjectMapper objectMapper = new ObjectMapper();
     
     @Autowired
@@ -62,6 +62,17 @@ public class TaskProcessService {
     @Autowired
     private StorageStrategy storageStrategy;
 
+    @Autowired
+    private FileRepository fileRepository;
+
+    /** 每批推理的底片数。批越小，中断时损失越少、磁盘峰值占用越低 */
+    @Value("${ai-services.vision-ai.batch-size:50}")
+    private int batchSize = DEFAULT_BATCH_SIZE;
+
+    /** 每批开始前要求的最小剩余磁盘空间（MB），设为负数可关闭预检 */
+    @Value("${ai-services.vision-ai.min-free-disk-mb:1024}")
+    private long minFreeDiskMb = 1024;
+
     @Value("${storage.local.result-dir:/app/data/results}")
     private String resultBaseDir;
 
@@ -72,244 +83,489 @@ public class TaskProcessService {
     private String storageType;
     
     /**
-     * 异步处理任务 (仅视觉 AI，结果追加到大的 JSON 文件中)
+     * 异步处理任务：按批推理，每批结果立即落库。
+     *
+     * 只处理未完成（非 COMPLETED）的底片，因此同一入口同时承担“首次执行”和“继续执行”。
+     * 任务级故障（推理服务不可用、磁盘满、超时等）会立即停止，已落库的批次保持完成，
+     * 其余底片保持待处理，用户排除故障后点击“继续执行”即可接着跑。
+     * 任意一张底片失败，任务最终都标记为失败且不生成报告。
      */
     @Async("aiTaskExecutor")
     public void processTaskAsync(String taskId) {
-        logger.info("开始处理任务 (全量 Python 批量处理): taskId={}", taskId);
-        List<String> stagedRelativePaths = new ArrayList<>();
-        
-        try {
-            Task task = taskRepository.findById(taskId)
-                .orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
-            
-            // 1. 初始化结果文件 (JSON 格式)
-            String resultRelativePath = "result_" + taskId + ".json";
-            Path resultFilePath = Paths.get(resultBaseDir, resultRelativePath);
-            Files.createDirectories(resultFilePath.getParent());
-            
-            // 初始化为 JSON 数组开始
-            Files.write(resultFilePath, "[".getBytes("UTF-8"));
+        logger.info("开始处理任务 (分批推理): taskId={}, batchSize={}", taskId, effectiveBatchSize());
 
-            // 2. 更新数据库状态
-            task.setStatus(Task.Status.PROCESSING);
+        Task task = taskRepository.findById(taskId).orElse(null);
+        if (task == null) {
+            logger.error("任务不存在，无法处理: taskId={}", taskId);
+            return;
+        }
+
+        List<TaskFile> allTaskFiles = taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId);
+        if (allTaskFiles.isEmpty()) {
+            failTask(taskId, new TaskErrorClassifier.Failure(TaskErrorClassifier.NO_FILES, "任务文件列表为空", null));
+            return;
+        }
+
+        List<TaskFile> pendingFiles = allTaskFiles.stream()
+            .filter(tf -> tf.getStatus() != TaskFile.Status.COMPLETED)
+            .collect(Collectors.toList());
+        int totalFiles = allTaskFiles.size();
+
+        task.setStatus(Task.Status.PROCESSING);
+        task.setErrorCode(null);
+        task.setErrorMessage(null);
+        task.setErrorDetail(null);
+        task.setEndTime(null);
+        applyCounters(task, allTaskFiles);
+        task.setUpdatedAt(LocalDateTime.now());
+        taskRepository.save(task);
+
+        int batchSize = effectiveBatchSize();
+        int batchCount = (pendingFiles.size() + batchSize - 1) / batchSize;
+        logger.info("任务待处理底片: taskId={}, pending={}, total={}, batches={}",
+            taskId, pendingFiles.size(), totalFiles, batchCount);
+
+        for (int b = 0; b < batchCount; b++) {
+            List<TaskFile> batch = pendingFiles.subList(b * batchSize, Math.min((b + 1) * batchSize, pendingFiles.size()));
+            String inferenceTaskId = taskId + "-b" + (b + 1);
+            List<String> stagedRelativePaths = new ArrayList<>();
+            try {
+                processBatch(taskId, allTaskFiles, batch, inferenceTaskId, b + 1, batchCount, stagedRelativePaths);
+            } catch (Exception e) {
+                logger.error("任务处理中断: taskId={}, batch={}/{}, error={}", taskId, b + 1, batchCount, e.getMessage(), e);
+                revertUnfinishedFiles(batch);
+                failTask(taskId, TaskErrorClassifier.classify(e));
+                return;
+            } finally {
+                cleanupStagedInferenceFiles(taskId, stagedRelativePaths);
+                cleanupTaskInferenceResultDirectory(inferenceTaskId);
+            }
+        }
+
+        finishTask(taskId, allTaskFiles);
+    }
+
+    private int effectiveBatchSize() {
+        return batchSize > 0 ? batchSize : DEFAULT_BATCH_SIZE;
+    }
+
+    /**
+     * 处理一批底片：磁盘预检 → 暂存 → 推理 → 逐张落库。
+     * 整批全部失败时视为环境问题（而非个别底片损坏），抛出异常让任务停止，避免继续空跑剩余批次。
+     */
+    private void processBatch(String taskId, List<TaskFile> allTaskFiles, List<TaskFile> batch,
+                              String inferenceTaskId, int batchNo, int batchCount,
+                              List<String> stagedRelativePaths) {
+        logger.info("开始处理批次: taskId={}, batch={}/{}, files={}", taskId, batchNo, batchCount, batch.size());
+
+        ensureDiskSpace(batch);
+
+        LocalDateTime startTime = LocalDateTime.now();
+        for (TaskFile tf : batch) {
+            tf.setStatus(TaskFile.Status.PROCESSING);
+            tf.setErrorMessage(null);
+            tf.setProcessingStartTime(startTime);
+            tf.setProcessingEndTime(null);
+        }
+        taskFileRepository.saveAll(batch);
+
+        stageFilesForInference(taskId, batch, stagedRelativePaths);
+
+        int doneBeforeBatch = countFinished(allTaskFiles);
+        List<String> paths = batch.stream().map(TaskFile::getMinioFilePath).collect(Collectors.toList());
+
+        AiServiceClient.BatchInferenceResult batchResult = aiServiceClient.runBatchInference(paths, inferenceTaskId,
+            processedInBatch -> updateProgress(taskId, doneBeforeBatch + processedInBatch, allTaskFiles.size()),
+            errorLogs -> appendErrorDetail(taskId, errorLogs),
+            (status, stage, progress, total, currentFile) -> updateStageProgress(taskId, stage, progress));
+
+        int successCount = 0;
+        String firstError = null;
+        for (TaskFile tf : batch) {
+            String path = tf.getMinioFilePath();
+            String visionResult = batchResult.getResults().get(path);
+            if (visionResult != null) {
+                applySuccessResult(tf, visionResult);
+                successCount++;
+            } else {
+                String error = batchResult.getErrors().getOrDefault(path, AiServiceClient.MISSING_RESULT_ERROR);
+                applyFailedResult(tf, error);
+                if (firstError == null) {
+                    firstError = error;
+                }
+            }
+        }
+        taskFileRepository.saveAll(batch);
+
+        Task task = taskRepository.findById(taskId).orElse(null);
+        if (task != null) {
+            applyCounters(task, allTaskFiles);
             task.setUpdatedAt(LocalDateTime.now());
-            task.setTaskReport(resultRelativePath); // 借用此字段存储 JSON 结果路径
             taskRepository.save(task);
-            
-            List<TaskFile> allTaskFiles = taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId);
-            if (allTaskFiles.isEmpty()) {
-                handleTaskFailure(taskId, "任务文件列表为空");
+        }
+        logger.info("批次完成: taskId={}, batch={}/{}, success={}, failed={}",
+            taskId, batchNo, batchCount, successCount, batch.size() - successCount);
+
+        if (successCount == 0 && firstError != null) {
+            String code = TaskErrorClassifier.classifyText(firstError);
+            if (TaskErrorClassifier.UNKNOWN.equals(code)) {
+                throw new TaskProcessingException(TaskErrorClassifier.UNKNOWN,
+                    "第 " + batchNo + " 批的 " + batch.size() + " 张底片全部处理失败，已停止任务，可能是推理环境异常。首个错误："
+                        + abbreviate(firstError) + "。" + TaskErrorClassifier.RESUME_HINT);
+            }
+            throw new TaskProcessingException(code, TaskErrorClassifier.userMessageFor(code,
+                new RuntimeException(firstError)) + "（第 " + batchNo + " 批底片全部失败，首个错误：" + abbreviate(firstError) + "）");
+        }
+    }
+
+    /** 推理成功：解析评级、矫正、焊缝位置、黑度、缺陷记录、OCR 并标记完成 */
+    private void applySuccessResult(TaskFile tf, String res) {
+        tf.setVisionResult(res);
+        try {
+            JsonNode root = objectMapper.readTree(res);
+            if (root.has("metadata") && root.get("metadata").has("suggested_quality_level")) {
+                tf.setPlateQuality(root.get("metadata").get("suggested_quality_level").asText());
+            }
+            // 解析矫正信息（由 AiServiceClient.transformToAIVisionFormat() 嵌入到 metadata）
+            JsonNode corrMeta = root.path("metadata");
+            if (!corrMeta.isMissingNode()) {
+                tf.setCorrectionRotation(corrMeta.path("correction_rotation").asInt(0));
+                tf.setCorrectionFlip(corrMeta.path("correction_flip").asBoolean(false));
+                // 解析焊缝位置检测结果（B 路径）
+                JsonNode weldLocNode = corrMeta.path("weld_location");
+                if (!weldLocNode.isMissingNode() && weldLocNode.isArray()) {
+                    tf.setWeldLocation(weldLocNode.toString());
+                }
+                // 解析缺陷位置检测2结果（D 路径，含 origin_text、detections 完整数据）
+                JsonNode defectPosNode = corrMeta.path("defect_position");
+                if (!defectPosNode.isMissingNode() && defectPosNode.isObject()) {
+                    tf.setDefectPosition(defectPosNode.toString());
+                }
+                // 解析灰度密度值（底片黑度），任务执行时始终用最新计算结果覆盖
+                String grayscaleDensity = corrMeta.path("grayscale_density").asText(null);
+                if (grayscaleDensity != null && !grayscaleDensity.isBlank()) {
+                    tf.setFilmDensity(grayscaleDensity);
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("解析建议评级失败: taskFileId={}, error={}", tf.getTaskFileId(), e.getMessage());
+        }
+
+        try {
+            saveDefectRecordsFromVisionResult(tf.getTaskFileId(), res);
+        } catch (Exception e) {
+            logger.warn("保存缺陷记录失败: taskFileId={}, error={}", tf.getTaskFileId(), e.getMessage());
+        }
+
+        // 从 Vision AI 结果顶层 ocr 节点提取 IQI 数据
+        try {
+            JsonNode ocrNode = objectMapper.readTree(res).path("ocr");
+            if (!ocrNode.isMissingNode() && !ocrNode.isNull()) {
+                parseOcrResultAndUpdateTaskFile(tf, objectMapper.writeValueAsString(ocrNode));
+            }
+        } catch (Exception e) {
+            logger.warn("解析OCR结果失败: taskFileId={}, error={}", tf.getTaskFileId(), e.getMessage());
+        }
+
+        tf.setStatus(TaskFile.Status.COMPLETED);
+        tf.setErrorMessage(null);
+        tf.setProcessingEndTime(LocalDateTime.now());
+    }
+
+    /** 推理失败：记录原因，并清掉旧的缺陷/焊口记录，避免残留上一轮结果被当成本次结论 */
+    private void applyFailedResult(TaskFile tf, String error) {
+        tf.setVisionResult(null);
+        tf.setStatus(TaskFile.Status.FAILED);
+        tf.setErrorMessage(error);
+        tf.setProcessingEndTime(LocalDateTime.now());
+        try {
+            defectRecordRepository.deleteByTaskFileId(tf.getTaskFileId());
+            weldJointRepository.deleteByTaskFileId(tf.getTaskFileId());
+        } catch (Exception e) {
+            logger.warn("清理失败底片的旧记录出错: taskFileId={}, error={}", tf.getTaskFileId(), e.getMessage());
+        }
+    }
+
+    /** 所有批次跑完：有失败底片则任务失败（不生成报告），否则写结果文件、完成任务并生成报告 */
+    private void finishTask(String taskId, List<TaskFile> allTaskFiles) {
+        List<TaskFile> failed = allTaskFiles.stream()
+            .filter(tf -> tf.getStatus() != TaskFile.Status.COMPLETED)
+            .collect(Collectors.toList());
+
+        if (!failed.isEmpty()) {
+            StringBuilder detail = new StringBuilder();
+            for (TaskFile tf : failed.subList(0, Math.min(50, failed.size()))) {
+                detail.append(tf.getLogicalFilePath()).append(": ").append(tf.getErrorMessage()).append('\n');
+            }
+            String message = failed.size() + " 张底片处理失败，任务未生成报告。请在失败详情中查看每张底片的原因，处理后点击“继续执行”重试失败的底片。";
+            failTask(taskId, new TaskErrorClassifier.Failure(TaskErrorClassifier.FILES_FAILED, message, detail.toString()));
+            return;
+        }
+
+        try {
+            String resultRelativePath = writeResultJson(taskId, allTaskFiles);
+            Task finalTask = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
+            applyCounters(finalTask, allTaskFiles);
+            finalTask.setProgress(100);
+            finalTask.setTaskReport(resultRelativePath);
+            finalTask.setStatus(Task.Status.COMPLETED);
+            finalTask.setErrorCode(null);
+            finalTask.setErrorMessage(null);
+            finalTask.setEndTime(LocalDateTime.now());
+            finalTask.setUpdatedAt(LocalDateTime.now());
+            taskRepository.save(finalTask);
+        } catch (Exception e) {
+            logger.error("任务收尾失败: taskId={}", taskId, e);
+            failTask(taskId, TaskErrorClassifier.classify(e));
+            return;
+        }
+
+        try {
+            reportService.generateReportForTask(taskId);
+        } catch (Exception e) {
+            logger.error("生成报告失败: taskId={}, error={}", taskId, e.getMessage());
+        }
+        logger.info("任务处理完成: taskId={}, files={}", taskId, allTaskFiles.size());
+    }
+
+    /** 按全部已完成底片生成结果 JSON（数组），供任务详情接口读取 */
+    private String writeResultJson(String taskId, List<TaskFile> allTaskFiles) throws java.io.IOException {
+        String resultRelativePath = "result_" + taskId + ".json";
+        Path resultFilePath = Paths.get(resultBaseDir, resultRelativePath);
+        Files.createDirectories(resultFilePath.getParent());
+        try (java.io.BufferedWriter writer = Files.newBufferedWriter(resultFilePath, java.nio.charset.StandardCharsets.UTF_8)) {
+            writer.write("[");
+            boolean first = true;
+            for (TaskFile tf : allTaskFiles) {
+                if (tf.getVisionResult() == null) {
+                    continue;
+                }
+                Map<String, Object> resultEntry = new LinkedHashMap<>();
+                resultEntry.put("fileId", tf.getFileId());
+                resultEntry.put("logicalPath", tf.getLogicalFilePath());
+                resultEntry.put("visionResult", objectMapper.readTree(tf.getVisionResult()));
+                resultEntry.put("timestamp", LocalDateTime.now().toString());
+                if (!first) {
+                    writer.write(",");
+                }
+                writer.write(objectMapper.writeValueAsString(resultEntry));
+                first = false;
+            }
+            writer.write("]");
+        }
+        return resultRelativePath;
+    }
+
+    private static int countFinished(List<TaskFile> files) {
+        int count = 0;
+        for (TaskFile tf : files) {
+            if (tf.getStatus() == TaskFile.Status.COMPLETED || tf.getStatus() == TaskFile.Status.FAILED) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** 计数以底片实际状态为准，继续执行时进度从已完成数量接着走 */
+    private void applyCounters(Task task, List<TaskFile> allTaskFiles) {
+        int success = 0;
+        int failed = 0;
+        for (TaskFile tf : allTaskFiles) {
+            if (tf.getStatus() == TaskFile.Status.COMPLETED) {
+                success++;
+            } else if (tf.getStatus() == TaskFile.Status.FAILED) {
+                failed++;
+            }
+        }
+        int processed = success + failed;
+        task.setSuccessFiles(success);
+        task.setFailedFiles(failed);
+        task.setProcessedFiles(processed);
+        task.setProgress(Math.max(safeProgress(task), mapProcessedFilesToProgress(processed, allTaskFiles.size())));
+    }
+
+    /**
+     * 任务停下（失败/中断/准备继续执行）时按底片实际状态重置计数和进度。
+     * 执行中的进度来自推理服务的实时回报，中断后本批未落库的底片会退回待处理，
+     * 若不重置，界面会显示“38%”而实际已完成 0 张。停下时进度 = 已完成张数 / 总张数。
+     */
+    static void resetCountersToActual(Task task, List<TaskFile> allTaskFiles) {
+        int success = 0;
+        int failed = 0;
+        for (TaskFile tf : allTaskFiles) {
+            if (tf.getStatus() == TaskFile.Status.COMPLETED) {
+                success++;
+            } else if (tf.getStatus() == TaskFile.Status.FAILED) {
+                failed++;
+            }
+        }
+        task.setSuccessFiles(success);
+        task.setFailedFiles(failed);
+        task.setProcessedFiles(success + failed);
+        int total = allTaskFiles.size();
+        task.setProgress(total == 0 ? 0 : Math.min(99, success * 100 / total));
+    }
+
+    private static int safeProgress(Task task) {
+        return task.getProgress() == null ? 0 : task.getProgress();
+    }
+
+    private void updateProgress(String taskId, int processedFiles, int totalFiles) {
+        try {
+            Task currentTask = taskRepository.findById(taskId).orElse(null);
+            if (currentTask == null) {
                 return;
             }
-
-            // 更新所有文件状态为 PROCESSING
-            for (TaskFile tf : allTaskFiles) {
-                tf.setStatus(TaskFile.Status.PROCESSING);
-                tf.setProcessingStartTime(LocalDateTime.now());
-            }
-            taskFileRepository.saveAll(allTaskFiles);
-
-            stageFilesForInference(taskId, allTaskFiles, stagedRelativePaths);
-
-            // 3. 一次性调用 Python 进行全量推理
-            // 收集所有文件的相对路径 (使用 minioFilePath，即物理存储路径，包含 Project/User 层级)
-            List<String> paths = allTaskFiles.stream().map(TaskFile::getMinioFilePath).collect(Collectors.toList());
-            
-            // 构建 minioFilePath -> TaskFile 的映射，用于后续查找 taskFileId
-            Map<String, TaskFile> pathToTaskFile = allTaskFiles.stream()
-                .collect(Collectors.toMap(TaskFile::getMinioFilePath, tf -> tf));
-            
-            // 3.1 准备进度更新的回调 (OCR已合并到Vision AI流水线，以Vision AI进度为准)
-            final int totalFiles = allTaskFiles.size();
-            final AtomicInteger visionProgress = new AtomicInteger(0);
-
-            Runnable updateCombinedProgress = () -> {
-                try {
-                    Task currentTask = taskRepository.findById(taskId).orElse(null);
-                    if (currentTask != null) {
-                        int progress = visionProgress.get();
-                        currentTask.setProcessedFiles(progress);
-                        currentTask.setSuccessFiles(progress);
-                        int percent = mapProcessedFilesToProgress(progress, totalFiles);
-                        currentTask.setProgress(percent);
-                        // 如果推理全部完成（即达到 100%），强制设置为 99%，
-                        // 这样只有在后续写入数据库完成后才会变为 100%
-                        if (progress == totalFiles && totalFiles > 0) {
-                            currentTask.setProgress(99);
-                        }
-                        taskRepository.save(currentTask);
-                        logger.info("任务进度更新: taskId={}, processed={}/{}, progress={}%", taskId, progress, totalFiles, currentTask.getProgress());
-                    }
-                } catch (Exception e) {
-                    logger.warn("更新进度失败: taskId={}", taskId);
-                }
-            };
-
-            AiServiceClient.StatusCallback statusCallback = (status, stage, progress, total, currentFile) -> {
-                try {
-                    if (progress > 0) {
-                        return;
-                    }
-                    Task currentTask = taskRepository.findById(taskId).orElse(null);
-                    if (currentTask == null) {
-                        return;
-                    }
-                    int stageProgress = mapStageToProgress(stage);
-                    if (stageProgress > currentTask.getProgress()) {
-                        currentTask.setProgress(stageProgress);
-                        taskRepository.save(currentTask);
-                        logger.info("任务阶段进度更新: taskId={}, stage={}, progress={}%, currentFile={}",
-                            taskId, stage, stageProgress, currentFile);
-                    }
-                } catch (Exception e) {
-                    logger.warn("更新阶段进度失败: taskId={}, stage={}", taskId, stage);
-                }
-            };
-
-            // 3.2 调用 Vision AI 服务 (OCR已合并到推理流水线中，结果通过metadata.ocr返回)
-            Map<String, String> visionResults = aiServiceClient.callBatchVisionAi(paths, taskId,
-                (processedCount) -> {
-                    visionProgress.set(processedCount);
-                    updateCombinedProgress.run();
-                },
-                (errorLogs) -> {
-                    try {
-                        Task currentTask = taskRepository.findById(taskId).orElse(null);
-                        if (currentTask != null) {
-                            String errorMsg = String.join("\n", errorLogs);
-                            if (errorMsg.length() > 60000) {
-                                errorMsg = errorMsg.substring(errorMsg.length() - 60000);
-                            }
-                            currentTask.setErrorMessage(errorMsg);
-                            taskRepository.save(currentTask);
-                        }
-                    } catch (Exception e) {
-                        logger.error("保存错误日志失败: taskId={}", taskId);
-                    }
-                },
-                statusCallback
-            );
-
-            logger.info("AI 服务调用完成: taskId={}, visionResults={}", taskId, visionResults.size());
-
-
-            // 4. 处理结果并写回
-            StringBuilder jsonBatch = new StringBuilder();
-            int successCount = 0;
-            int failedCount = 0;
-
-            for (int j = 0; j < allTaskFiles.size(); j++) {
-                TaskFile tf = allTaskFiles.get(j);
-                // 使用 minioFilePath 从结果 map 中获取
-                String res = visionResults.get(tf.getMinioFilePath());
-                
-                tf.setVisionResult(res);
-                
-                // 解析 metadata 中的建议评级
-                if (res != null) {
-                    try {
-                        JsonNode root = objectMapper.readTree(res);
-                        if (root.has("metadata") && root.get("metadata").has("suggested_quality_level")) {
-                            String qLevel = root.get("metadata").get("suggested_quality_level").asText();
-                            tf.setPlateQuality(qLevel);
-                        }
-                        // 解析矫正信息（由 AiServiceClient.transformToAIVisionFormat() 嵌入到 metadata）
-                        JsonNode corrMeta = root.path("metadata");
-                        if (!corrMeta.isMissingNode()) {
-                            tf.setCorrectionRotation(corrMeta.path("correction_rotation").asInt(0));
-                            tf.setCorrectionFlip(corrMeta.path("correction_flip").asBoolean(false));
-                            // 解析焊缝位置检测结果（B 路径）
-                            JsonNode weldLocNode = corrMeta.path("weld_location");
-                            if (!weldLocNode.isMissingNode() && weldLocNode.isArray()) {
-                                tf.setWeldLocation(weldLocNode.toString());
-                            }
-                            // 解析缺陷位置检测2结果（D 路径，含 origin_text、detections 完整数据）
-                            JsonNode defectPosNode = corrMeta.path("defect_position");
-                            if (!defectPosNode.isMissingNode() && defectPosNode.isObject()) {
-                                tf.setDefectPosition(defectPosNode.toString());
-                            }
-                            // 解析灰度密度值（底片黑度），任务执行时始终用最新计算结果覆盖
-                            String grayscaleDensity = corrMeta.path("grayscale_density").asText(null);
-                            if (grayscaleDensity != null && !grayscaleDensity.isBlank()) {
-                                tf.setFilmDensity(grayscaleDensity);
-                            }
-                        }
-                    } catch (Exception e) {
-                        logger.warn("解析建议评级失败: {}", e.getMessage());
-                    }
-                }
-                
-                // 只要有结果返回就算成功完成处理，无论是否有缺陷
-                tf.setStatus(res != null ? TaskFile.Status.COMPLETED : TaskFile.Status.FAILED);
-                tf.setProcessingEndTime(LocalDateTime.now());
-                
-                if (res != null) {
-                    successCount++;
-                    // 构造当前文件的结果对象，用于追加到大 JSON
-                    Map<String, Object> resultEntry = new HashMap<>();
-                    resultEntry.put("fileId", tf.getFileId());
-                    resultEntry.put("logicalPath", tf.getLogicalFilePath());
-                    resultEntry.put("visionResult", objectMapper.readTree(res));
-                    resultEntry.put("timestamp", LocalDateTime.now().toString());
-
-                    if (j > 0) {
-                        jsonBatch.append(",");
-                    }
-                    jsonBatch.append(objectMapper.writeValueAsString(resultEntry));
-                    
-                    // 5. 解析推理结果并保存到 defect_record 表
-                    try {
-                        saveDefectRecordsFromVisionResult(tf.getTaskFileId(), res);
-                    } catch (Exception e) {
-                        logger.warn("保存缺陷记录失败: taskFileId={}, error={}", tf.getTaskFileId(), e.getMessage());
-                    }
-                    
-                    // 6. 从 Vision AI 结果顶层 ocr 节点提取 IQI 数据
-                    try {
-                        JsonNode ocrNode = objectMapper.readTree(res).path("ocr");
-                        if (!ocrNode.isMissingNode() && !ocrNode.isNull()) {
-                            parseOcrResultAndUpdateTaskFile(tf, objectMapper.writeValueAsString(ocrNode));
-                        }
-                    } catch (Exception e) {
-                        logger.warn("解析OCR结果失败: taskFileId={}, error={}", tf.getTaskFileId(), e.getMessage());
-                    }
-                } else {
-                    failedCount++;
-                }
-            }
-            taskFileRepository.saveAll(allTaskFiles);
-
-            // 6. 写入 JSON 文件内容
-            Files.write(resultFilePath, jsonBatch.toString().getBytes("UTF-8"), StandardOpenOption.APPEND);
-            
-            // 7. 结束 JSON 数组并完成任务
-            Files.write(resultFilePath, "]".getBytes("UTF-8"), StandardOpenOption.APPEND);
-            
-            Task finalTask = taskRepository.findById(taskId).get();
-            finalTask.setProcessedFiles(allTaskFiles.size());
-            finalTask.setSuccessFiles(successCount);
-            finalTask.setFailedFiles(failedCount);
-            finalTask.setStatus(Task.Status.COMPLETED);
-            finalTask.setEndTime(LocalDateTime.now());
-            taskRepository.save(finalTask);
-            
-            // 任务完成，生成报告
-            try {
-                reportService.generateReportForTask(taskId);
-            } catch (Exception e) {
-                logger.error("生成报告失败: taskId={}, error={}", taskId, e.getMessage());
-            }
-            
-            logger.info("任务处理完成: taskId={}, success={}, failed={}", taskId, successCount, failedCount);
-            
+            int processed = Math.min(processedFiles, totalFiles);
+            currentTask.setProcessedFiles(processed);
+            // 推理全部完成但结果尚未落库时停在 99%，收尾完成后才到 100%
+            currentTask.setProgress(Math.min(99, Math.max(safeProgress(currentTask),
+                mapProcessedFilesToProgress(processed, totalFiles))));
+            currentTask.setUpdatedAt(LocalDateTime.now());
+            taskRepository.save(currentTask);
         } catch (Exception e) {
-            logger.error("任务处理异常: taskId={}, error={}", taskId, e.getMessage(), e);
-            handleTaskFailure(taskId, e.getMessage());
-        } finally {
-            cleanupStagedInferenceFiles(taskId, stagedRelativePaths);
-            cleanupTaskInferenceResultDirectory(taskId);
+            logger.warn("更新进度失败: taskId={}", taskId);
         }
+    }
+
+    private void updateStageProgress(String taskId, String stage, int progress) {
+        try {
+            if (progress > 0) {
+                return;
+            }
+            Task currentTask = taskRepository.findById(taskId).orElse(null);
+            if (currentTask == null) {
+                return;
+            }
+            int stageProgress = mapStageToProgress(stage);
+            if (stageProgress > safeProgress(currentTask)) {
+                currentTask.setProgress(stageProgress);
+                taskRepository.save(currentTask);
+            }
+        } catch (Exception e) {
+            logger.warn("更新阶段进度失败: taskId={}, stage={}", taskId, stage);
+        }
+    }
+
+    private void appendErrorDetail(String taskId, List<String> errorLogs) {
+        try {
+            Task currentTask = taskRepository.findById(taskId).orElse(null);
+            if (currentTask == null || errorLogs == null || errorLogs.isEmpty()) {
+                return;
+            }
+            String previous = currentTask.getErrorDetail();
+            String appended = (previous == null || previous.isEmpty() ? "" : previous + "\n") + String.join("\n", errorLogs);
+            currentTask.setErrorDetail(TaskErrorClassifier.truncateDetail(appended));
+            taskRepository.save(currentTask);
+        } catch (Exception e) {
+            logger.error("保存错误日志失败: taskId={}", taskId);
+        }
+    }
+
+    /** 中断时把本批尚未出结果的底片退回待处理，继续执行时会重新处理 */
+    private void revertUnfinishedFiles(List<TaskFile> batch) {
+        try {
+            List<TaskFile> reverted = new ArrayList<>();
+            for (TaskFile tf : batch) {
+                if (tf.getStatus() == TaskFile.Status.PROCESSING) {
+                    tf.setStatus(TaskFile.Status.PENDING);
+                    tf.setProcessingStartTime(null);
+                    tf.setProcessingEndTime(null);
+                    reverted.add(tf);
+                }
+            }
+            if (!reverted.isEmpty()) {
+                taskFileRepository.saveAll(reverted);
+            }
+        } catch (Exception e) {
+            logger.error("回退未完成底片状态失败", e);
+        }
+    }
+
+    /**
+     * 磁盘空间预检：暂存原图（MinIO 存储时）和推理服务生成的 8bit 预处理图/可视化都要占用空间，
+     * 按本批原图大小的倍数估算，空间不足时在写盘前就以明确原因失败。
+     */
+    private void ensureDiskSpace(List<TaskFile> batch) {
+        if (minFreeDiskMb < 0) {
+            return;
+        }
+        long batchBytes = estimateBatchBytes(batch);
+        long reserve = minFreeDiskMb * 1024L * 1024L;
+
+        Map<java.nio.file.FileStore, Long> required = new LinkedHashMap<>();
+        Map<java.nio.file.FileStore, Path> storePaths = new LinkedHashMap<>();
+        if ("minio".equalsIgnoreCase(storageType)) {
+            addRequirement(required, storePaths, Paths.get(inferenceInputBaseDir), batchBytes);
+        }
+        addRequirement(required, storePaths, Paths.get(resultBaseDir), batchBytes * 2);
+
+        for (Map.Entry<java.nio.file.FileStore, Long> entry : required.entrySet()) {
+            long usable;
+            try {
+                usable = entry.getKey().getUsableSpace();
+            } catch (Exception e) {
+                logger.warn("读取磁盘剩余空间失败，跳过预检: {}", e.getMessage());
+                continue;
+            }
+            long need = entry.getValue() + reserve;
+            if (usable < need) {
+                Path path = storePaths.get(entry.getKey());
+                throw new TaskProcessingException(TaskErrorClassifier.DISK_FULL,
+                    "磁盘空间不足：" + path + " 所在磁盘剩余 " + formatBytes(usable) + "，本批 " + batch.size()
+                        + " 张底片预计需要 " + formatBytes(need) + "（含 " + formatBytes(reserve) + " 安全余量）。"
+                        + "请清理磁盘后点击“继续执行”，已完成的底片会自动跳过。");
+            }
+        }
+    }
+
+    private void addRequirement(Map<java.nio.file.FileStore, Long> required, Map<java.nio.file.FileStore, Path> storePaths,
+                                Path dir, long bytes) {
+        Path existing = dir.toAbsolutePath().normalize();
+        while (existing != null && !Files.exists(existing)) {
+            existing = existing.getParent();
+        }
+        if (existing == null) {
+            return;
+        }
+        try {
+            java.nio.file.FileStore store = Files.getFileStore(existing);
+            required.merge(store, bytes, Long::sum);
+            storePaths.putIfAbsent(store, dir);
+        } catch (Exception e) {
+            logger.warn("无法识别磁盘，跳过预检: path={}, error={}", dir, e.getMessage());
+        }
+    }
+
+    private long estimateBatchBytes(List<TaskFile> batch) {
+        long total = 0L;
+        try {
+            List<String> fileIds = batch.stream().map(TaskFile::getFileId).filter(Objects::nonNull).collect(Collectors.toList());
+            for (com.aivision.gateway.model.File file : fileRepository.findAllById(fileIds)) {
+                if (file.getFileSize() != null) {
+                    total += file.getFileSize();
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("估算批次文件大小失败: {}", e.getMessage());
+        }
+        return total;
+    }
+
+    static String formatBytes(long bytes) {
+        double gb = bytes / (1024.0 * 1024 * 1024);
+        if (gb >= 1) {
+            return String.format("%.1f GB", gb);
+        }
+        return String.format("%.0f MB", bytes / (1024.0 * 1024));
+    }
+
+    private static String abbreviate(String text) {
+        if (text == null) {
+            return "";
+        }
+        String trimmed = text.trim();
+        return trimmed.length() > 200 ? trimmed.substring(0, 200) + "…" : trimmed;
     }
 
     private int mapStageToProgress(String stage) {
@@ -580,15 +836,25 @@ public class TaskProcessService {
         return className;
     }
     
-    private void handleTaskFailure(String taskId, String errorMessage) {
+    private void failTask(String taskId, TaskErrorClassifier.Failure failure) {
         try {
             Task task = taskRepository.findById(taskId).orElse(null);
             if (task != null) {
                 task.setStatus(Task.Status.FAILED);
-                task.setErrorMessage(errorMessage);
+                task.setErrorCode(failure.getCode());
+                task.setErrorMessage(failure.getMessage());
+                String existing = task.getErrorDetail();
+                String detail = failure.getDetail();
+                if (existing != null && !existing.isEmpty()) {
+                    detail = detail == null ? existing : existing + "\n" + detail;
+                }
+                task.setErrorDetail(TaskErrorClassifier.truncateDetail(detail));
+                resetCountersToActual(task, taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId));
                 task.setEndTime(LocalDateTime.now());
+                task.setUpdatedAt(LocalDateTime.now());
                 taskRepository.save(task);
             }
+            logger.warn("任务失败: taskId={}, code={}, message={}", taskId, failure.getCode(), failure.getMessage());
         } catch (Exception e) {
             logger.error("记录任务失败状态出错: taskId={}", taskId, e);
         }

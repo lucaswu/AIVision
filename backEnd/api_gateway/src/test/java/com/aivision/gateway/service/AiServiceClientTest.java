@@ -1,61 +1,138 @@
 package com.aivision.gateway.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
-import org.mockito.Spy;
-import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestTemplate;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
-@ExtendWith(MockitoExtension.class)
+/**
+ * AiServiceClient 与推理服务交互的完整流程（提交 → 轮询 → 取结果 → 释放），RestTemplate 用 mock 代替。
+ */
 class AiServiceClientTest {
 
-    @InjectMocks
-    private AiServiceClient aiServiceClient;
+    private static final String BASE = "http://inference";
 
-    // 使用真实 ObjectMapper 进行解析测试
-    @Spy
-    private ObjectMapper objectMapper = new ObjectMapper();
+    private AiServiceClient client;
+    private RestTemplate restTemplate;
+    private final ObjectMapper mapper = new ObjectMapper();
 
-    @Test
-    void testCallVisionAi_ReturnsMockData() {
-        String taskId = "task-123";
-        String filePath = "/some/path/image.jpg";
+    @BeforeEach
+    void setUp() {
+        client = new AiServiceClient();
+        restTemplate = mock(RestTemplate.class);
+        ReflectionTestUtils.setField(client, "restTemplate", restTemplate);
+        ReflectionTestUtils.setField(client, "inferenceServiceUrl", BASE);
+        ReflectionTestUtils.setField(client, "timeoutMinutes", 1);
+        when(restTemplate.postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class)))
+            .thenReturn(ResponseEntity.ok("{\"status\":\"accepted\"}"));
+    }
 
-        // Act
-        String resultJson = aiServiceClient.callVisionAi(filePath, taskId);
-
-        // Assert
-        assertNotNull(resultJson);
-        assertTrue(resultJson.contains("metadata"), "Result should contain metadata");
-        assertTrue(resultJson.contains("results"), "Result should contain results array");
-        // Update: 'porosity' is mapped to 'E_round_defect' by postProcessVisionResult
-        assertTrue(resultJson.contains("E_round_defect"), "Result should contain mapped defect 'E_round_defect'");
-        
-        // 验证 JSON 格式是否合法
-        assertDoesNotThrow(() -> objectMapper.readTree(resultJson));
+    private void statusSequence(String inferenceTaskId, String... bodies) {
+        ResponseEntity<String>[] rest = new ResponseEntity[bodies.length - 1];
+        for (int i = 1; i < bodies.length; i++) {
+            rest[i - 1] = ResponseEntity.ok(bodies[i]);
+        }
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + inferenceTaskId + "/status"), eq(String.class)))
+            .thenReturn(ResponseEntity.ok(bodies[0]), rest);
     }
 
     @Test
-    void testCallVisionAi_PostProcessing() {
-        String taskId = "task-123";
-        String filePath = "test.jpg";
+    void runBatchInference_ShouldReturnPerFileResultsAndErrorsAndReleaseTask() throws Exception {
+        String id = "task-1-b1";
+        statusSequence(id,
+            "{\"status\":\"processing\",\"progress\":1,\"total\":3,\"stage\":\"running\"}",
+            "{\"status\":\"completed\",\"progress\":3,\"total\":3}");
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/result"), eq(String.class)))
+            .thenReturn(ResponseEntity.ok("{\"results\":["
+                + "{\"image_path\":\"/app/data/files/p/a.dcm\",\"width\":100,\"height\":50,\"rois\":[{\"detections\":["
+                + "{\"class_name\":\"porosity\",\"confidence\":0.9,\"bbox\":[1,2,3,4]}]}]},"
+                + "{\"image_path\":\"/app/data/files/p/b.dcm\",\"error\":\"ValueError: 无法解码\"}"
+                + "]}"));
 
-        // Act
-        String resultJson = aiServiceClient.callVisionAi(filePath, taskId);
+        AiServiceClient.BatchInferenceResult result = client.runBatchInference(
+            List.of("/p/a.dcm", "/p/b.dcm", "/p/c.dcm"), id, null, null, null);
 
-        try {
-            JsonNode root = objectMapper.readTree(resultJson);
-            // 验证 metadata 中的 total_defects 是否存在
-            assertTrue(root.get("metadata").has("total_defects"));
-            // 验证 results 数组不为空
-            assertTrue(root.get("results").size() > 0);
-        } catch (Exception e) {
-            fail("JSON parsing failed: " + e.getMessage());
-        }
+        String a = result.getResults().get("/p/a.dcm");
+        assertNotNull(a);
+        assertEquals("气孔", mapper.readTree(a).path("results").get(0).path("strName").asText());
+        assertEquals("1", mapper.readTree(a).path("metadata").path("total_defects").asText());
+        assertEquals("ValueError: 无法解码", result.getErrors().get("/p/b.dcm"));
+        assertEquals(AiServiceClient.MISSING_RESULT_ERROR, result.getErrors().get("/p/c.dcm"));
+        verify(restTemplate).delete(BASE + "/inference/" + id);
+    }
+
+    @Test
+    void runBatchInference_FailedStatus_ShouldThrowWithInferenceError() {
+        String id = "task-2-b1";
+        statusSequence(id, "{\"status\":\"failed\",\"error_message\":\"OSError: [Errno 28] No space left on device\"}");
+
+        RuntimeException ex = assertThrows(RuntimeException.class,
+            () -> client.runBatchInference(List.of("/p/a.dcm"), id, null, null, null));
+
+        assertEquals(TaskErrorClassifier.DISK_FULL, TaskErrorClassifier.classify(ex).getCode());
+        verify(restTemplate).delete(BASE + "/inference/" + id);
+    }
+
+    @Test
+    void runBatchInference_StatusNotFound_ShouldReportInferenceRestarted() {
+        String id = "task-3-b1";
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/status"), eq(String.class)))
+            .thenThrow(HttpClientErrorException.create(HttpStatus.NOT_FOUND, "Not Found", null, null, null));
+
+        RuntimeException ex = assertThrows(RuntimeException.class,
+            () -> client.runBatchInference(List.of("/p/a.dcm"), id, null, null, null));
+
+        assertEquals(TaskErrorClassifier.INFERENCE_RESTARTED, TaskErrorClassifier.classify(ex).getCode());
+    }
+
+    @Test
+    void runBatchInference_TransientUnreachable_ShouldKeepPolling() {
+        String id = "task-4-b1";
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/status"), eq(String.class)))
+            .thenThrow(new ResourceAccessException("I/O error on GET request: Connection refused"))
+            .thenReturn(ResponseEntity.ok("{\"status\":\"completed\",\"progress\":1,\"total\":1}"));
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/result"), eq(String.class)))
+            .thenReturn(ResponseEntity.ok("{\"results\":[{\"image_path\":\"/app/data/files/p/a.dcm\",\"rois\":[]}]}"));
+
+        AiServiceClient.BatchInferenceResult result = client.runBatchInference(List.of("/p/a.dcm"), id, null, null, null);
+
+        assertTrue(result.getResults().containsKey("/p/a.dcm"), "短暂不可达后恢复，应正常拿到结果");
+    }
+
+    @Test
+    void runBatchInference_UnreachableBeyondTolerance_ShouldFailAsUnavailable() {
+        String id = "task-5-b1";
+        client.unreachableToleranceMs = 0;
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/status"), eq(String.class)))
+            .thenThrow(new ResourceAccessException("I/O error on GET request: Connection refused"));
+
+        RuntimeException ex = assertThrows(RuntimeException.class,
+            () -> client.runBatchInference(List.of("/p/a.dcm"), id, null, null, null));
+
+        assertEquals(TaskErrorClassifier.INFERENCE_UNAVAILABLE, TaskErrorClassifier.classify(ex).getCode());
+    }
+
+    @Test
+    void runBatchInference_SubmitRejectedRuntimeNotReady_ShouldClassifyAsModelNotReady() {
+        when(restTemplate.postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class)))
+            .thenThrow(org.springframework.web.client.HttpServerErrorException.create(HttpStatus.SERVICE_UNAVAILABLE,
+                "Service Unavailable", null,
+                "{\"detail\":\"RUNTIME_NOT_READY: no active set\"}".getBytes(), null));
+
+        RuntimeException ex = assertThrows(RuntimeException.class,
+            () -> client.runBatchInference(List.of("/p/a.dcm"), "task-6-b1", null, null, null));
+
+        assertEquals(TaskErrorClassifier.MODEL_NOT_READY, TaskErrorClassifier.classify(ex).getCode());
     }
 }
-

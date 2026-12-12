@@ -113,6 +113,39 @@ public class TaskController {
         try {
             taskService.restartTask(taskId, projectId, userId);
             return ResponseEntity.ok(ApiResponse.success("任务已重新启动", null));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(409).body(ApiResponse.error(409, e.getMessage()));
+        } catch (Exception e) {
+            return ResponseEntity.status(500).body(ApiResponse.error(500, e.getMessage()));
+        }
+    }
+
+    @PostMapping("/{task_id}/resume")
+    @Operation(summary = "继续执行任务", description = "跳过已完成的底片，只处理失败和未处理的底片")
+    public ResponseEntity<ApiResponse<Void>> resumeTask(
+        @PathVariable("task_id") String taskId,
+        @RequestHeader("project-id") String projectId,
+        @RequestHeader("user-id") String userId) {
+        try {
+            taskService.resumeTask(taskId, projectId, userId);
+            return ResponseEntity.ok(ApiResponse.success("任务已继续执行", null));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(409).body(ApiResponse.error(409, e.getMessage()));
+        } catch (Exception e) {
+            return ResponseEntity.status(500).body(ApiResponse.error(500, e.getMessage()));
+        }
+    }
+
+    @GetMapping("/{task_id}/failure")
+    @Operation(summary = "任务失败详情", description = "返回任务失败原因、处理建议及失败底片清单")
+    public ResponseEntity<ApiResponse<TaskFailureResponse>> getTaskFailure(
+        @PathVariable("task_id") String taskId,
+        @RequestHeader("project-id") String projectId,
+        @RequestHeader("user-id") String userId) {
+        try {
+            return ResponseEntity.ok(ApiResponse.success(taskService.getTaskFailure(taskId, projectId, userId)));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(404).body(ApiResponse.error(404, e.getMessage()));
         } catch (Exception e) {
             return ResponseEntity.status(500).body(ApiResponse.error(500, e.getMessage()));
         }

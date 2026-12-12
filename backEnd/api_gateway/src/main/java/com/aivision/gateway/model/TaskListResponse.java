@@ -108,6 +108,10 @@ public class TaskListResponse {
         @Schema(description = "错误信息", example = "null")
         private String errorMessage;
 
+        @JsonProperty("ErrorCode")
+        @Schema(description = "失败类别，如 DISK_FULL、INFERENCE_UNAVAILABLE、FILES_FAILED")
+        private String errorCode;
+
         @JsonProperty("IsArchived")
         private Boolean isArchived;
 
@@ -142,6 +146,9 @@ public class TaskListResponse {
         }
         
         // Getters and Setters
+        public String getErrorCode() { return errorCode; }
+        public void setErrorCode(String errorCode) { this.errorCode = errorCode; }
+
         public String getId() { return id; }
         public void setId(String id) { this.id = id; }
         

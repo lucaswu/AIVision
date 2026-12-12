@@ -396,9 +396,15 @@ public class TaskService {
 
     @Transactional
     public void restartTask(String taskId, String projectId, String userId) {
-        Task task = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
-        if (!task.getProjectId().equals(projectId) || !task.getUserId().equals(userId)) throw new RuntimeException("无权限操作此任务");
-        if (task.getIsArchived() != null && task.getIsArchived()) throw new RuntimeException("任务已归档，无法重启");
+        Task task = loadOwnedTask(taskId, projectId, userId, "重启");
+
+        // 条件切换状态：执行中/排队中的任务不能重跑，同时防止连点启动两次
+        int switched = taskRepository.transitionStatus(taskId,
+            EnumSet.of(Task.Status.FAILED, Task.Status.COMPLETED), Task.Status.PENDING, LocalDateTime.now());
+        if (switched == 0) {
+            throw new IllegalStateException(describeNotRestartable(task.getStatus(), "重新执行"));
+        }
+        task = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
 
         // 删除旧结果文件
         if (task.getTaskReport() != null) {
@@ -415,8 +421,7 @@ public class TaskService {
         task.setSuccessFiles(0);
         task.setFailedFiles(0);
         task.setTaskReport(null);
-        task.setErrorMessage(null);
-        task.setEndTime(null);
+        clearTaskError(task);
         task.setUpdatedAt(LocalDateTime.now());
         taskRepository.save(task);
 
@@ -432,6 +437,118 @@ public class TaskService {
         taskFileRepository.saveAll(taskFiles);
 
         scheduleAsyncProcessing(taskId);
+    }
+
+    /**
+     * 继续执行失败的任务：已完成的底片保持不变（含审核状态），
+     * 失败和中断时未处理完的底片重新排队处理。
+     */
+    @Transactional
+    public void resumeTask(String taskId, String projectId, String userId) {
+        Task task = loadOwnedTask(taskId, projectId, userId, "继续执行");
+
+        int switched = taskRepository.transitionStatus(taskId,
+            EnumSet.of(Task.Status.FAILED), Task.Status.PENDING, LocalDateTime.now());
+        if (switched == 0) {
+            throw new IllegalStateException(describeNotRestartable(task.getStatus(), "继续执行"));
+        }
+        task = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
+
+        List<TaskFile> taskFiles = taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId);
+        List<TaskFile> toRetry = new ArrayList<>();
+        for (TaskFile tf : taskFiles) {
+            if (tf.getStatus() != TaskFile.Status.COMPLETED) {
+                tf.setStatus(TaskFile.Status.PENDING);
+                tf.setErrorMessage(null);
+                tf.setProcessingStartTime(null);
+                tf.setProcessingEndTime(null);
+                toRetry.add(tf);
+            }
+        }
+        taskFileRepository.saveAll(toRetry);
+
+        task.setStatus(Task.Status.PENDING);
+        TaskProcessService.resetCountersToActual(task, taskFiles);
+        clearTaskError(task);
+        task.setUpdatedAt(LocalDateTime.now());
+        taskRepository.save(task);
+
+        logger.info("继续执行任务: taskId={}, retryFiles={}, completedFiles={}",
+            taskId, toRetry.size(), taskFiles.size() - toRetry.size());
+        scheduleAsyncProcessing(taskId);
+    }
+
+    /** 任务失败详情：任务级原因 + 失败底片清单 */
+    @Transactional(readOnly = true)
+    public TaskFailureResponse getTaskFailure(String taskId, String projectId, String userId) {
+        Task task = taskRepository.findByTaskIdAndProjectIdAndUserId(taskId, projectId, userId)
+            .orElseThrow(() -> new IllegalArgumentException("任务不存在或无权限访问"));
+
+        List<TaskFile> taskFiles = taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId);
+        TaskFailureResponse resp = new TaskFailureResponse();
+        resp.setTaskId(taskId);
+        resp.setStatus(task.getStatus().name().toLowerCase());
+        resp.setErrorCode(task.getErrorCode());
+        resp.setErrorMessage(task.getErrorMessage());
+        resp.setErrorDetail(task.getErrorDetail());
+        resp.setTotalFiles(taskFiles.size());
+
+        List<TaskFile> failed = new ArrayList<>();
+        int completed = 0;
+        int pending = 0;
+        for (TaskFile tf : taskFiles) {
+            if (tf.getStatus() == TaskFile.Status.COMPLETED) {
+                completed++;
+            } else if (tf.getStatus() == TaskFile.Status.FAILED) {
+                failed.add(tf);
+            } else {
+                pending++;
+            }
+        }
+        resp.setCompletedFiles(completed);
+        resp.setFailedFiles(failed.size());
+        resp.setPendingFiles(pending);
+
+        Map<String, String> fileNames = new HashMap<>();
+        List<String> fileIds = new ArrayList<>();
+        for (TaskFile tf : failed) {
+            fileIds.add(tf.getFileId());
+        }
+        for (File f : fileRepository.findAllById(fileIds)) {
+            fileNames.put(f.getFileId(), f.getOriginalName());
+        }
+        List<TaskFailureResponse.FailedFile> list = new ArrayList<>();
+        for (TaskFile tf : failed) {
+            list.add(new TaskFailureResponse.FailedFile(tf.getTaskFileId(),
+                fileNames.getOrDefault(tf.getFileId(), tf.getLogicalFilePath()),
+                tf.getLogicalFilePath(), tf.getErrorMessage()));
+        }
+        resp.setFailedFileList(list);
+        return resp;
+    }
+
+    private Task loadOwnedTask(String taskId, String projectId, String userId, String action) {
+        Task task = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
+        if (!task.getProjectId().equals(projectId) || !task.getUserId().equals(userId)) throw new RuntimeException("无权限操作此任务");
+        if (task.getIsArchived() != null && task.getIsArchived()) throw new RuntimeException("任务已归档，无法" + action);
+        return task;
+    }
+
+    private static void clearTaskError(Task task) {
+        task.setErrorCode(null);
+        task.setErrorMessage(null);
+        task.setErrorDetail(null);
+        task.setEndTime(null);
+    }
+
+    private static String describeNotRestartable(Task.Status status, String action) {
+        if (status == Task.Status.PROCESSING || status == Task.Status.PENDING) {
+            return "任务正在执行或排队中，无法" + action;
+        }
+        if (status == Task.Status.COMPLETED) {
+            return "任务已成功完成，无需" + action;
+        }
+        return "任务状态已变化，请刷新后重试";
     }
 
     @Transactional
@@ -644,6 +761,7 @@ public class TaskService {
                 task.getErrorMessage()
             );
             item.setIsArchived(task.getIsArchived());
+            item.setErrorCode(task.getErrorCode());
             if (task.getEndTime() != null) item.setEndTime(task.getEndTime().format(DATE_TIME_FORMATTER));
             return item;
         }

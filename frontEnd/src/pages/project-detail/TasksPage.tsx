@@ -36,12 +36,14 @@ import {
   CloseCircleOutlined,
   InfoCircleOutlined,
   ExclamationCircleOutlined,
+  PlayCircleOutlined,
 } from "@ant-design/icons";
 import type { TableColumnsType, TreeDataNode } from "antd";
 import { useRequest } from "ahooks";
 import { useNavigate } from "react-router-dom";
 import { taskAPI, fileAPI } from "../../utils/api";
-import { Task, TaskStatus, FileTreeNode, TaskSubmitRequest } from "../../utils/data";
+import { Task, TaskStatus, FileTreeNode, TaskSubmitRequest, TASK_ERROR_LABELS } from "../../utils/data";
+import TaskFailureModal from "./components/TaskFailureModal";
 
 const { Title, Text, Paragraph, Link } = Typography;
 
@@ -66,6 +68,7 @@ const TasksPage: React.FC<TasksPageProps> = ({
   const [showRestartModal, setShowRestartModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [actionTask, setActionTask] = useState<Task | null>(null);
+  const [failureTask, setFailureTask] = useState<Task | null>(null);
 
   // 1. 获取任务列表
   const {
@@ -129,7 +132,7 @@ const TasksPage: React.FC<TasksPageProps> = ({
       dataIndex: "Status",
       key: "Status",
       width: 120,
-      render: (status) => {
+      render: (status, record) => {
         const config = {
           [TaskStatus.PENDING]: { color: "default", text: "等待中", icon: <SyncOutlined spin /> },
           [TaskStatus.PROCESSING]: { color: "processing", text: "进行中", icon: <SyncOutlined spin /> },
@@ -137,7 +140,18 @@ const TasksPage: React.FC<TasksPageProps> = ({
           [TaskStatus.FAILED]: { color: "error", text: "失败", icon: <CloseCircleOutlined /> },
         };
         const item = config[status] || { color: "default", text: status };
-        return <Tag color={item.color} icon={item.icon}>{item.text}</Tag>;
+        if (status !== TaskStatus.FAILED) {
+          return <Tag color={item.color} icon={item.icon}>{item.text}</Tag>;
+        }
+        const label = (record.ErrorCode && TASK_ERROR_LABELS[record.ErrorCode]) || "查看原因";
+        return (
+          <Tooltip title={record.ErrorMessage || "点击查看失败原因"}>
+            <Space direction="vertical" size={2} style={{ cursor: "pointer" }} onClick={() => setFailureTask(record)}>
+              <Tag color={item.color} icon={item.icon}>{item.text}</Tag>
+              <Text type="danger" style={{ fontSize: 12 }}>{label}</Text>
+            </Space>
+          </Tooltip>
+        );
       },
     },
     {
@@ -153,16 +167,29 @@ const TasksPage: React.FC<TasksPageProps> = ({
             status={record.Status === TaskStatus.FAILED ? "exception" : progress === 100 ? "success" : "active"}
             format={(percent) => `${percent}%`}
           />
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            已完成 {record.SuccessFiles ?? 0}/{record.FileCount} 张
+            {record.FailedFiles > 0 ? `，失败 ${record.FailedFiles} 张` : ""}
+          </Text>
         </div>
       ),
     },
     {
       title: "操作",
       key: "action",
-      width: 150,
+      width: 170,
       render: (_, record) => (
         <Space size="middle">
-          {record.Status !== TaskStatus.PROCESSING && (
+          {record.Status === TaskStatus.FAILED && !isReadOnly && (
+            <Tooltip title="继续执行（跳过已完成的底片）">
+              <Button
+                type="text"
+                icon={<PlayCircleOutlined style={{ color: "#1677ff" }} />}
+                onClick={() => confirmResume(record)}
+              />
+            </Tooltip>
+          )}
+          {record.Status !== TaskStatus.PROCESSING && record.Status !== TaskStatus.PENDING && (
             <Tooltip title="重新执行">
               <Button 
                 type="text" 
@@ -214,6 +241,40 @@ const TasksPage: React.FC<TasksPageProps> = ({
     }
   );
 
+  // 3.1 继续执行：跳过已完成的底片
+  const { run: resumeTask, loading: resumeLoading } = useRequest(
+    (taskId: string) => taskAPI.resumeTask(taskId, projectId),
+    {
+      manual: true,
+      onSuccess: () => {
+        message.success("任务已继续执行，已完成的底片将自动跳过");
+        setFailureTask(null);
+        refreshTasks();
+      },
+    }
+  );
+
+  const confirmResume = (record: Task) => {
+    const done = record.SuccessFiles ?? 0;
+    Modal.confirm({
+      title: "继续执行任务",
+      icon: <PlayCircleOutlined style={{ color: "#1677ff" }} />,
+      content: (
+        <div>
+          <Paragraph>任务名称：<Text strong>{record.Name}</Text></Paragraph>
+          <Paragraph>
+            将跳过已完成的 <Text strong>{done}</Text> 张底片，
+            只处理失败和未处理的 <Text strong>{Math.max(record.FileCount - done, 0)}</Text> 张。
+          </Paragraph>
+          {record.ErrorMessage && <Paragraph type="secondary">上次失败原因：{record.ErrorMessage}</Paragraph>}
+        </div>
+      ),
+      okText: "继续执行",
+      cancelText: "取消",
+      onOk: () => resumeTask(record.Id),
+    });
+  };
+
   // 4. 删除任务
   const { run: deleteTask, loading: deleteLoading } = useRequest(
     () => taskAPI.deleteTask(actionTask!.Id, projectId),
@@ -264,6 +325,18 @@ const TasksPage: React.FC<TasksPageProps> = ({
         </Card>
       </div>
 
+      {/* 失败详情 */}
+      <TaskFailureModal
+        open={Boolean(failureTask)}
+        projectId={projectId}
+        taskId={failureTask?.Id}
+        taskName={failureTask?.Name}
+        canResume={!isReadOnly}
+        resumeLoading={resumeLoading}
+        onResume={() => failureTask && resumeTask(failureTask.Id)}
+        onClose={() => setFailureTask(null)}
+      />
+
       {/* 重新执行确认框 */}
       <Modal
         title={
@@ -283,9 +356,12 @@ const TasksPage: React.FC<TasksPageProps> = ({
           <Paragraph>任务名称：<Text strong>{actionTask?.Name}</Text></Paragraph>
           <div style={{ backgroundColor: "#fffbe6", padding: "16px", borderRadius: "8px", border: "1px solid #ffe58f", marginBottom: 16 }}>
             <Space direction="vertical">
-              <Space><Text type="warning"><ReloadOutlined /></Text><Text>将删除该任务的所有执行记录</Text></Space>
+              <Space><Text type="warning"><ReloadOutlined /></Text><Text>将清空所有底片的检测结果（包括已完成的），全部重新检测</Text></Space>
               <Space><Text type="warning"><ReloadOutlined /></Text><Text>将删除所有未归档的检测报告</Text></Space>
               <Space><Text type="warning"><ReloadOutlined /></Text><Text>任务将使用相同配置重新执行</Text></Space>
+              {actionTask?.Status === TaskStatus.FAILED && (
+                <Space><Text type="secondary"><PlayCircleOutlined /></Text><Text type="secondary">只想处理失败或未完成的底片，请改用“继续执行”</Text></Space>
+              )}
             </Space>
           </div>
           <Row gutter={16}>

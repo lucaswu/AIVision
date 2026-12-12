@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 
 import java.nio.file.Path;
@@ -66,6 +67,8 @@ public class AiServiceClient {
 
     // 轮询间隔（毫秒）
     private static final long POLL_INTERVAL_MS = 500;
+    /** 轮询时推理服务连续不可达的容忍时间，超过后判定为推理服务不可用 */
+    long unreachableToleranceMs = 60_000;
 
     // model-agent 在模型发布切换时会短暂拒绝新推理请求（HTTP 409 MODEL_SWITCH_IN_PROGRESS）。
     // 蓝绿部署这个窗口通常只有几秒到几十秒，值得退避重试；显存不足触发排空时窗口可长达
@@ -130,45 +133,70 @@ public class AiServiceClient {
     }
 
     /**
-     * 批量调用视觉AI检测服务，支持进度回调
-     * @param relativeStoredPaths 一批文件的逻辑/相对路径列表
-     * @param taskId 任务ID
-     * @param progressCallback 进度回调函数，参数为已完成数量
-     * @param errorLogCallback 错误日志回调函数，参数为日志内容
-     * @return Map (relativePath -> visionResultJson)
+     * 一批底片的推理结果：成功的底片在 results 中，失败的底片在 errors 中（附原因）。
+     * 推理服务没返回结果的底片同样记入 errors。
      */
-    public Map<String, String> callBatchVisionAi(List<String> relativeStoredPaths, String taskId, 
-                                                Consumer<Integer> progressCallback, 
-                                                Consumer<List<String>> errorLogCallback) {
-        return callBatchVisionAi(relativeStoredPaths, taskId, progressCallback, errorLogCallback, null);
+    public static class BatchInferenceResult {
+        private final Map<String, String> results = new LinkedHashMap<>();
+        private final Map<String, String> errors = new LinkedHashMap<>();
+
+        public Map<String, String> getResults() { return results; }
+        public Map<String, String> getErrors() { return errors; }
     }
 
+    static final String MISSING_RESULT_ERROR = "推理服务未返回该底片的结果";
+
+    /**
+     * 批量调用视觉AI检测服务（兼容旧调用方）：只返回推理成功的底片结果。
+     */
     public Map<String, String> callBatchVisionAi(List<String> relativeStoredPaths, String taskId,
                                                 Consumer<Integer> progressCallback,
-                                                Consumer<List<String>> errorLogCallback,
-                                                StatusCallback statusCallback) {
+                                                Consumer<List<String>> errorLogCallback) {
+        return runBatchInference(relativeStoredPaths, taskId, progressCallback, errorLogCallback, null).getResults();
+    }
+
+    /**
+     * 提交一批底片推理并等待完成。
+     *
+     * @param relativeStoredPaths 本批底片的存储相对路径
+     * @param inferenceTaskId 推理服务侧的任务号（每批唯一）
+     * @return 每张底片的结果或失败原因
+     * @throws RuntimeException 整批失败（推理服务不可用、磁盘满、超时等），由调用方分类展示
+     */
+    public BatchInferenceResult runBatchInference(List<String> relativeStoredPaths, String inferenceTaskId,
+                                                  Consumer<Integer> progressCallback,
+                                                  Consumer<List<String>> errorLogCallback,
+                                                  StatusCallback statusCallback) {
         if (relativeStoredPaths == null || relativeStoredPaths.isEmpty()) {
-            return new HashMap<>();
+            return new BatchInferenceResult();
         }
 
-        logger.info("批量调用 Vision AI 服务 (HTTP): count={}, taskId={}", relativeStoredPaths.size(), taskId);
-        
+        logger.info("批量调用 Vision AI 服务 (HTTP): count={}, inferenceTaskId={}", relativeStoredPaths.size(), inferenceTaskId);
+
         try {
-            // 1. 提交推理任务
-            submitInferenceTask(taskId, relativeStoredPaths);
-            
-            // 2. 轮询等待完成
-            waitForCompletion(taskId, relativeStoredPaths.size(), progressCallback, errorLogCallback, statusCallback);
-            
-            // 3. 获取并解析结果
-            return fetchAndParseResults(taskId, relativeStoredPaths);
-            
+            submitInferenceTask(inferenceTaskId, relativeStoredPaths);
+            waitForCompletion(inferenceTaskId, relativeStoredPaths.size(), progressCallback, errorLogCallback, statusCallback);
+            return fetchAndParseResults(inferenceTaskId, relativeStoredPaths);
         } catch (Exception e) {
-            logger.error("调用推理服务失败: taskId={}", taskId, e);
+            logger.error("调用推理服务失败: inferenceTaskId={}", inferenceTaskId, e);
             if (errorLogCallback != null) {
                 errorLogCallback.accept(List.of("推理服务调用失败: " + e.getMessage()));
             }
-            throw new RuntimeException("调用推理服务失败", e);
+            if (e instanceof TaskProcessingException) {
+                throw (TaskProcessingException) e;
+            }
+            throw new RuntimeException("调用推理服务失败: " + e.getMessage(), e);
+        } finally {
+            releaseInferenceTask(inferenceTaskId);
+        }
+    }
+
+    /** 推理服务把任务状态放在内存字典里，每批结束后释放，避免长期运行累积 */
+    private void releaseInferenceTask(String inferenceTaskId) {
+        try {
+            restTemplate.delete(inferenceServiceUrl + "/inference/" + inferenceTaskId);
+        } catch (Exception e) {
+            logger.debug("释放推理服务任务记录失败（忽略）: inferenceTaskId={}, error={}", inferenceTaskId, e.getMessage());
         }
     }
 
@@ -232,6 +260,7 @@ public class AiServiceClient {
         long timeoutMs = timeoutMinutes * 60 * 1000L;
         
         int lastProgress = 0;
+        long unreachableSince = 0L;
         
         while (true) {
             // 检查超时
@@ -239,9 +268,28 @@ public class AiServiceClient {
                 throw new RuntimeException("推理任务超时: " + timeoutMinutes + "分钟");
             }
             
+            ResponseEntity<String> response;
             try {
-                ResponseEntity<String> response = restTemplate.getForEntity(statusUrl, String.class);
-                
+                response = restTemplate.getForEntity(statusUrl, String.class);
+                unreachableSince = 0L;
+            } catch (HttpClientErrorException.NotFound e) {
+                throw new TaskProcessingException(TaskErrorClassifier.INFERENCE_RESTARTED,
+                    TaskErrorClassifier.userMessageFor(TaskErrorClassifier.INFERENCE_RESTARTED, e), e);
+            } catch (ResourceAccessException e) {
+                // 推理服务短暂不可达（网络抖动、容器重启中）时继续等待，超过容忍时间才判定失败
+                long now = System.currentTimeMillis();
+                if (unreachableSince == 0L) {
+                    unreachableSince = now;
+                }
+                if (now - unreachableSince > unreachableToleranceMs) {
+                    throw e;
+                }
+                logger.warn("查询推理状态失败，将重试: taskId={}, error={}", taskId, e.getMessage());
+                sleepPollInterval();
+                continue;
+            }
+
+            try {
                 if (!response.getStatusCode().is2xxSuccessful()) {
                     Thread.sleep(POLL_INTERVAL_MS);
                     continue;
@@ -299,10 +347,19 @@ public class AiServiceClient {
         }
     }
 
+    private void sleepPollInterval() {
+        try {
+            Thread.sleep(POLL_INTERVAL_MS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("推理任务被中断", ie);
+        }
+    }
+
     /**
      * 获取并解析推理结果
      */
-    private Map<String, String> fetchAndParseResults(String taskId, List<String> expectedPaths) {
+    private BatchInferenceResult fetchAndParseResults(String taskId, List<String> expectedPaths) {
         String resultUrl = inferenceServiceUrl + "/inference/" + taskId + "/result";
         
         try {
@@ -322,44 +379,82 @@ public class AiServiceClient {
     }
 
     /**
-     * 解析推理结果
+     * 解析推理结果。按存储相对路径精确匹配（同名底片可能位于不同目录），
+     * 推理服务标记了 error 或没有返回的底片记为失败，绝不补空结果——
+     * 空结果会被当成“无缺陷”，造成漏检。
      */
-    private Map<String, String> parseInferenceResults(JsonNode rootNode, List<String> expectedPaths, String taskId) {
-        Map<String, String> resultMap = new HashMap<>();
-        
-        try {
-            JsonNode resultsArray = rootNode.path("results");
-            
-            if (resultsArray.isArray()) {
-                for (JsonNode item : resultsArray) {
-                    String imagePath = item.path("image_path").asText();
-                    // 从完整路径中提取相对路径进行匹配
-                    String filename = Paths.get(imagePath).getFileName().toString();
-                    
-                    String matchedRelativePath = expectedPaths.stream()
-                        .filter(p -> p.endsWith(filename))
-                        .findFirst()
-                        .orElse(null);
-                        
-                    if (matchedRelativePath != null) {
-                        // 转换格式适配 AIVision 前端
-                        String transformedJson = transformToAIVisionFormat(item, matchedRelativePath, taskId);
-                        resultMap.put(matchedRelativePath, transformedJson);
-                    }
+    BatchInferenceResult parseInferenceResults(JsonNode rootNode, List<String> expectedPaths, String taskId) {
+        BatchInferenceResult batch = new BatchInferenceResult();
+        Map<String, List<String>> pathsByFileName = new HashMap<>();
+        for (String path : expectedPaths) {
+            pathsByFileName.computeIfAbsent(fileNameOf(path), k -> new ArrayList<>()).add(path);
+        }
+
+        JsonNode resultsArray = rootNode.path("results");
+        if (resultsArray.isArray()) {
+            for (JsonNode item : resultsArray) {
+                String imagePath = item.path("image_path").asText("");
+                String matched = matchExpectedPath(imagePath, expectedPaths, pathsByFileName);
+                if (matched == null) {
+                    logger.warn("推理结果无法对应到本批底片，已忽略: taskId={}, imagePath={}", taskId, imagePath);
+                    continue;
+                }
+                String error = item.path("error").asText(null);
+                if (error != null && !error.isBlank()) {
+                    batch.errors.put(matched, error);
+                    batch.results.remove(matched);
+                    continue;
+                }
+                try {
+                    batch.results.put(matched, transformToAIVisionFormat(item, matched, taskId));
+                    batch.errors.remove(matched);
+                } catch (Exception e) {
+                    logger.error("推理结果格式转换失败: taskId={}, path={}", taskId, matched, e);
+                    batch.errors.put(matched, "推理结果格式转换失败: " + e.getMessage());
                 }
             }
-        } catch (Exception e) {
-            logger.error("解析推理结果失败: taskId={}", taskId, e);
         }
-        
-        // 对于没返回结果的文件，填充空结果防止前端报错
+
         for (String path : expectedPaths) {
-            if (!resultMap.containsKey(path)) {
-                resultMap.put(path, createEmptyResult(path));
+            if (!batch.results.containsKey(path) && !batch.errors.containsKey(path)) {
+                batch.errors.put(path, MISSING_RESULT_ERROR);
             }
         }
-        
-        return resultMap;
+        return batch;
+    }
+
+    private static String normalizeRelative(String path) {
+        String p = path.replace('\\', '/');
+        while (p.startsWith("/")) {
+            p = p.substring(1);
+        }
+        return p;
+    }
+
+    private static String fileNameOf(String path) {
+        String p = path.replace('\\', '/');
+        int idx = p.lastIndexOf('/');
+        return idx >= 0 ? p.substring(idx + 1) : p;
+    }
+
+    private static String matchExpectedPath(String imagePath, List<String> expectedPaths,
+                                            Map<String, List<String>> pathsByFileName) {
+        if (imagePath == null || imagePath.isBlank()) {
+            return null;
+        }
+        String normalizedImage = imagePath.replace('\\', '/');
+        for (String expected : expectedPaths) {
+            String rel = normalizeRelative(expected);
+            if (normalizedImage.equals(rel) || normalizedImage.endsWith("/" + rel)) {
+                return expected;
+            }
+        }
+        // 路径结构不一致时退回按文件名匹配，但仅在文件名唯一时才采信，避免同名底片串结果
+        List<String> candidates = pathsByFileName.get(fileNameOf(normalizedImage));
+        if (candidates != null && candidates.size() == 1) {
+            return candidates.get(0);
+        }
+        return null;
     }
 
     /**
@@ -466,8 +561,7 @@ public class AiServiceClient {
             return objectMapper.writeValueAsString(finalResult);
             
         } catch (Exception e) {
-            logger.error("格式转换失败", e);
-            return createEmptyResult(relativePath);
+            throw new IllegalStateException("格式转换失败: " + e.getMessage(), e);
         }
     }
     
@@ -483,10 +577,6 @@ public class AiServiceClient {
         contour.add(List.of(x2, y2));
         contour.add(List.of(x1, y2));
         return contour;
-    }
-
-    private String createEmptyResult(String path) {
-        return String.format("{\"metadata\": {\"image_path\": \"%s\", \"total_defects\": \"0\", \"suggested_quality_level\": \"I\"}, \"results\": []}", path);
     }
 
     /**

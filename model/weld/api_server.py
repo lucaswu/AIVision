@@ -1525,7 +1525,8 @@ async def run_inference_task(request: InferenceRequest, lease: RuntimeLease | No
         error_msg = f"{str(e)}\n{traceback.format_exc()}"
         print(f"Inference failed for task {task_id}: {error_msg}")
         inference_tasks[task_id]["status"] = "failed"
-        inference_tasks[task_id]["error_message"] = str(e)
+        # 带上异常类型，便于网关识别错误类别（如 OSError Errno 28 磁盘满、CUDA OOM）
+        inference_tasks[task_id]["error_message"] = f"{type(e).__name__}: {e}"
     finally:
         if lease is not None and runtime_manager is not None:
             runtime_manager.release(lease)
@@ -1587,7 +1588,7 @@ def _sync_run_inference_direct(request: InferenceRequest, lease: RuntimeLease | 
 
         image_paths = rip.collect_images(None, file_list_path, args.max_images)
         prepared_root = output_dir / "prepared_inputs"
-        image_inputs = [rip._prepare_image_input(path, prepared_root) for path in image_paths]
+        image_inputs, prepare_failures = rip.prepare_image_inputs(image_paths, prepared_root, args.mode)
         inference_tasks[task_id]["stage"] = "running"
         _write_progress_file(output_dir, 0, len(image_inputs), None, "running")
         print(f"[Task {task_id}] Progress updated: 0/{len(image_inputs)} stage=running")
@@ -1596,7 +1597,7 @@ def _sync_run_inference_direct(request: InferenceRequest, lease: RuntimeLease | 
         with redirect_stdout(_PrefixedStream(log_prefix, sys.stdout)), redirect_stderr(
             _PrefixedStream(log_prefix, sys.stderr)
         ):
-            results = runner.run(image_inputs)
+            results = runner.run(image_inputs) + prepare_failures
 
         results_path = output_dir / args.results_json
         with open(results_path, "w", encoding="utf-8") as f:

@@ -2,10 +2,13 @@ package com.aivision.gateway.repository;
 
 import com.aivision.gateway.model.Task;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -70,4 +73,16 @@ public interface TaskRepository extends JpaRepository<Task, String> {
      * 根据项目ID删除任务
      */
     void deleteByProjectId(String projectId);
-} 
+
+    /**
+     * 条件状态切换：仅当任务当前状态在 fromStatuses 中时才更新，返回受影响行数。
+     * 用于“继续执行/重新执行”，防止连点或并发请求把同一任务启动两次。
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE Task t SET t.status = :toStatus, t.updatedAt = :now "
+         + "WHERE t.taskId = :taskId AND t.status IN :fromStatuses")
+    int transitionStatus(@Param("taskId") String taskId,
+                         @Param("fromStatuses") Collection<Task.Status> fromStatuses,
+                         @Param("toStatus") Task.Status toStatus,
+                         @Param("now") LocalDateTime now);
+}

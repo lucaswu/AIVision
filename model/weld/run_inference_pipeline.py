@@ -13,6 +13,7 @@ Features:
 
 import argparse
 import hashlib
+import errno
 import json
 import sys
 import os
@@ -192,6 +193,43 @@ def _needs_8bit_conversion(path: Path, image: np.ndarray) -> bool:
     return image.dtype != np.uint8
 
 
+class PreparedInputWriteError(RuntimeError):
+    """预处理图写盘失败。属于环境问题（通常是磁盘满），应让整批任务失败而不是归咎于单张底片。"""
+
+
+def _is_environment_error(exc: BaseException) -> bool:
+    """磁盘满、内存耗尽、写盘失败等环境问题：换哪张图都会失败，不能记成单张底片的错误。"""
+    if isinstance(exc, (PreparedInputWriteError, MemoryError)):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOSPC
+
+
+def build_image_error_result(image_path: Path, exc: BaseException, mode: Optional[str] = None) -> Dict[str, Any]:
+    """单张底片处理失败时的结果条目，供网关把该底片标记为失败并展示原因。"""
+    return {
+        "mode": mode,
+        "image_path": str(image_path),
+        "error": f"{type(exc).__name__}: {exc}",
+    }
+
+
+def prepare_image_inputs(
+    image_paths: List[Path], prepared_root: Path, mode: Optional[str] = None
+) -> Tuple[List["PreparedImageInput"], List[Dict[str, Any]]]:
+    """逐张预处理；单张读图/解码失败只记录该张的错误，环境问题（如磁盘满）直接抛出终止整批。"""
+    prepared: List[PreparedImageInput] = []
+    failures: List[Dict[str, Any]] = []
+    for path in image_paths:
+        try:
+            prepared.append(_prepare_image_input(path, prepared_root))
+        except Exception as exc:
+            if _is_environment_error(exc):
+                raise
+            print(f"[警告] 预处理 {path} 失败: {exc}")
+            failures.append(build_image_error_result(path, exc, mode))
+    return prepared, failures
+
+
 def _prepare_image_input(image_path: Path, prepared_root: Path) -> PreparedImageInput:
     image, invert = _read_image_for_preprocessing(image_path)
     if not _needs_8bit_conversion(image_path, image):
@@ -204,7 +242,7 @@ def _prepare_image_input(image_path: Path, prepared_root: Path) -> PreparedImage
 
     ok = cv2.imwrite(str(prepared_path), image_8)
     if not ok:
-        raise RuntimeError(f"写入预处理 8bit 图像失败: {prepared_path}")
+        raise PreparedInputWriteError(f"写入预处理 8bit 图像失败（磁盘空间可能不足）: {prepared_path}")
 
     print(f"[预处理] {image_path.name}: {image_path.suffix.lower()} / {image.dtype} -> 8bit PNG")
 
@@ -621,6 +659,10 @@ class InferencePipelineRunner:
                 })
             except Exception as exc:
                 print(f"[警告] 处理 {image_path} 时出错: {exc}")
+                if _is_environment_error(exc):
+                    raise
+                # 不能静默丢弃：网关会把缺失结果的底片当成失败，这里带上具体原因
+                results.append(build_image_error_result(image_path, exc, self.mode))
 
             # Update progress after both detection and OCR are done for this image
             if self.output_dir:
@@ -952,9 +994,9 @@ def main():
         iqi_inferencer=iqi_inferencer,
     )
     prepared_root = output_dir / "prepared_inputs"
-    image_inputs = [_prepare_image_input(path, prepared_root) for path in image_paths]
+    image_inputs, prepare_failures = prepare_image_inputs(image_paths, prepared_root, args.mode)
 
-    results = runner.run(image_inputs)
+    results = runner.run(image_inputs) + prepare_failures
 
     # Save weld detection results
     results_path = Path(args.results_json)

@@ -59,6 +59,10 @@ ai-services:
     connect-timeout-ms: ${AI_SERVICES_HTTP_CONNECT_TIMEOUT_MS:10000}
     read-timeout-ms: ${AI_SERVICES_HTTP_READ_TIMEOUT_MS:1800000}
   vision-ai:
+    # 任务分批推理：每批底片数，每批结果立即落库，中断后可从未完成的底片继续执行
+    batch-size: ${AI_SERVICES_VISION_BATCH_SIZE:50}
+    # 每批开始前要求暂存/结果目录所在磁盘至少保留的空间（MB），负数关闭预检
+    min-free-disk-mb: ${AI_SERVICES_VISION_MIN_FREE_DISK_MB:1024}
     # 推理模式配置
     inference-mode: ${AI_SERVICES_INFERENCE_MODE:det}
     device: ${AI_SERVICES_DEVICE:cuda:0}
