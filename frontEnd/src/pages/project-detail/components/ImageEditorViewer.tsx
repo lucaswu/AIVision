@@ -119,6 +119,11 @@ import {
   unapplyOrientationFromPoint,
 } from "./orientation";
 import {
+  buildViewEllipseClockPoints,
+  getManualEllipseClockLocalAngle,
+  getScreenBasisInSvg,
+} from "./ellipseClock";
+import {
   buildReviewFilePayload,
   persistDefectRecords,
   persistWeldJoints,
@@ -1176,10 +1181,21 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     return applyOrientationToPoint(raw.x, raw.y, rawW, rawH, viewOrientation);
   };
 
+  // 相对偏移量换算（差值不依赖画幅平移常数，即使原图尺寸尚未就绪也不会跳过方向变换）
+  const correctedToViewRelativePoint = (x: number, y: number): { x: number; y: number } => {
+    const rawW = rawImageWidth > 0 ? rawImageWidth : originalSize.w;
+    const rawH = rawImageHeight > 0 ? rawImageHeight : originalSize.h;
+    const safeW = rawW > 0 ? rawW : 1;
+    const safeH = rawH > 0 ? rawH : 1;
+    const corrO = orientationFromCorrection(selectedFile?.CorrectionRotation, selectedFile?.CorrectionFlip);
+    const raw = unapplyOrientationFromPoint(x, y, safeW, safeH, corrO);
+    return applyOrientationToPoint(raw.x, raw.y, safeW, safeH, viewOrientation);
+  };
+
   // 矫正坐标系的轴对齐 bbox → 显示坐标系 bbox（90°倍数变换保持轴对齐，两对角点即可确定）
-  const correctedBBoxToView = (x1: number, y1: number, x2: number, y2: number) => {
-    const p1 = correctedToViewPoint(x1, y1);
-    const p2 = correctedToViewPoint(x2, y2);
+  const correctedBBoxToViewRelative = (x1: number, y1: number, x2: number, y2: number) => {
+    const p1 = correctedToViewRelativePoint(x1, y1);
+    const p2 = correctedToViewRelativePoint(x2, y2);
     return {
       minX: Math.min(p1.x, p2.x),
       maxX: Math.max(p1.x, p2.x),
@@ -1195,8 +1211,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     originLabel: string
   ): string => {
     if (!origin) return '';
-    const bbox = correctedBBoxToView(cx1, cy1, cx2, cy2);
-    const originView = correctedToViewPoint(origin.x, origin.y);
+    const bbox = correctedBBoxToViewRelative(cx1, cy1, cx2, cy2);
+    const originView = correctedToViewRelativePoint(origin.x, origin.y);
     return formatDefectPosition(bbox.minX, bbox.maxX, originView.x, pixelRatio, originLabel);
   };
 
@@ -1209,11 +1225,11 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     if (shapes.length === 0) return '';
     const ellipse = getNearestEllipseParams(shapes, centerXc, centerYc);
     if (!ellipse) return '';
-    const bbox = correctedBBoxToView(
+    const bbox = correctedBBoxToViewRelative(
       ellipse.cx - ellipse.rx, ellipse.cy - ellipse.ry,
       ellipse.cx + ellipse.rx, ellipse.cy + ellipse.ry
     );
-    const c = correctedToViewPoint(centerXc, centerYc);
+    const c = correctedToViewRelativePoint(centerXc, centerYc);
     return getClockPositionLabel(
       c.x, c.y,
       (bbox.minX + bbox.maxX) / 2, (bbox.minY + bbox.maxY) / 2,
@@ -1533,11 +1549,19 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       setTempOrigin(null);
       positionSizeOriginDirtyRef.current = false;
 
+      const normR = ((rotation % 360) + 360) % 360;
+      const isSwapped = normR === 90 || normR === 270;
       const vInitCx = imgSize.w > 0 ? imgSize.w / 2 : 0;
       const vInitCy = imgSize.h > 0 ? imgSize.h / 2 : 0;
       setVerticalState({
         mode: 'placing',
-        shape: { cx: vInitCx, cy: vInitCy, rx: 180, ry: 15, rotation: 0 },  // ry 固定为 15，非常扁平
+        shape: {
+          cx: vInitCx,
+          cy: vInitCy,
+          rx: isSwapped ? 15 : 180,
+          ry: isSwapped ? 180 : 15,
+          rotation: 0,
+        },  // 短轴固定为 15，在屏幕上始终保持水平扁平外观
         drag: {
           active: false,
           type: null,
@@ -2370,9 +2394,11 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       // 2. 编辑模式：命中检测（只检测左右手柄和椭圆内部）
       if (verticalState.mode === 'editing' && verticalState.shape) {
         const s = verticalState.shape;
-        // 垂直成像：只有左右两个手柄（9' 和 3'）
-        const pLeft = { x: s.cx - s.rx, y: s.cy };   // 9' 位置（最左）
-        const pRight = { x: s.cx + s.rx, y: s.cy };  // 3' 位置（最右）
+        const { right, isAxesSwapped: vSwapped } = getScreenBasisInSvg(rotation, flipH);
+        const horizR = vSwapped ? s.ry : s.rx;
+        // 垂直成像：只有屏幕左右两个手柄（9' 和 3'）
+        const pLeft = { x: s.cx - horizR * right.x, y: s.cy - horizR * right.y };   // 9' 位置（屏幕最左）
+        const pRight = { x: s.cx + horizR * right.x, y: s.cy + horizR * right.y };  // 3' 位置（屏幕最右）
 
         let action: VerticalDragState['type'] = null;
         if (hitTestRect(x, y, pLeft.x, pLeft.y)) action = 'resize-l';
@@ -2528,11 +2554,21 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           newShape.cx = startS.cx + dx;
           newShape.cy = startS.cy + dy;
         } else {
-          // 左右拉伸：只改变 rx，ry 固定为 15，rotation 固定为 0
-          if (drag.type === 'resize-r') newShape.rx = Math.max(30, startS.rx + dx);  // 右侧拉伸
-          else if (drag.type === 'resize-l') newShape.rx = Math.max(30, startS.rx - dx);  // 左侧拉伸
-          // 保持 ry 和 rotation 不变
-          newShape.ry = 15;
+          // 屏幕左右拉伸：沿屏幕水平方向改变对应轴半径，短轴固定为 15，rotation 固定为 0
+          const { right, isAxesSwapped: vSwapped } = getScreenBasisInSvg(rotation, flipH);
+          const dHoriz = dx * right.x + dy * right.y;
+          const startHorizR = vSwapped ? startS.ry : startS.rx;
+          const nextHorizR = Math.max(
+            30,
+            drag.type === 'resize-r' ? startHorizR + dHoriz : startHorizR - dHoriz
+          );
+          if (vSwapped) {
+            newShape.rx = 15;
+            newShape.ry = nextHorizR;
+          } else {
+            newShape.rx = nextHorizR;
+            newShape.ry = 15;
+          }
           newShape.rotation = 0;
         }
         setVerticalState(prev => ({ ...prev, shape: newShape }));
@@ -3195,6 +3231,11 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         }
 
         if (resp.Data && resp.Data.length > 0) {
+          const loadTimeCorrOrientation = orientationFromCorrection(
+            selectedFile?.CorrectionRotation,
+            selectedFile?.CorrectionFlip
+          );
+          const loadTimeViewOrientation = buildInitialImageTransform(selectedFile).orientation;
           const hydratedDefects = hydrateDefectRecords({
             defectRecords: resp.Data,
             weldShapes: loadTimeWeldShapes,
@@ -3203,6 +3244,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
             pixelRatio,
             hasPixelCalibration,
             defectTypes: DEFECT_TYPES,
+            corrOrientation: loadTimeCorrOrientation,
+            viewOrientation: loadTimeViewOrientation,
           });
 
           setDefectRects(hydratedDefects.rects);
@@ -3534,6 +3577,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
   const applyOrientationOp = (op: (o: Orientation) => Orientation) => {
     const next = op(viewOrientation);
+    isInitialLoadRef.current = false;
     setViewOrientation(next);
     if (selectedFile) {
       // 同步到本地 TaskFile，切换文件再切回时无需重新拉取也能保持方向
@@ -4635,6 +4679,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 style={{ color: '#fff', width: 36, height: 32, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
                 onClick={() => {
                   setScale(1);
+                  isInitialLoadRef.current = false;
                   // 回到已保存的工作方向（用户矫正优先，AI 矫正兜底），不丢弃用户矫正
                   setViewOrientation(selectedFile ? buildInitialImageTransform(selectedFile).orientation : IDENTITY_ORIENTATION);
                   setPosition({ x: 0, y: 0 });
@@ -4923,60 +4968,28 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   {/* 0. 焊缝位置层（关键点标注，来自 location_0.pt）*/}
                   {showPositioningCoords && imageReady && !isImageResetingRef.current && selectedFile?.TaskFileId === prevTaskFileIdRef.current && (
                     weldLocationShapes.map((shape, idx) => {
-                      const corrRotation = selectedFile?.CorrectionRotation ?? 0;
-                      const corrFlipH = selectedFile?.CorrectionFlip ? -1 : 1;
-                      const normR = ((corrRotation % 360) + 360) % 360;
-                      const needsInverse = corrRotation !== 0 || corrFlipH === -1;
-                      const rimgW = (normR === 90 || normR === 270)
-                        ? (rawImageHeight || originalSize.h) : (rawImageWidth || originalSize.w);
-                      const rimgH = (normR === 90 || normR === 270)
-                        ? (rawImageWidth || originalSize.w) : (rawImageHeight || originalSize.h);
-
-                      // 从关键点拟合椭圆：计算中心和半径（关键点不足时回退到 bbox）
-                      const kps = shape.keypoints;
-                      let cx: number, cy: number, rx: number, ry: number;
-                      if (kps.length >= 2) {
-                        const xs = kps.map(k => k.x);
-                        const ys = kps.map(k => k.y);
-                        cx = (Math.max(...xs) + Math.min(...xs)) / 2;
-                        cy = (Math.max(...ys) + Math.min(...ys)) / 2;
-                        rx = (Math.max(...xs) - Math.min(...xs)) / 2;
-                        ry = (Math.max(...ys) - Math.min(...ys)) / 2;
-                      } else {
-                        cx = (shape.x1 + shape.x2) / 2;
-                        cy = (shape.y1 + shape.y2) / 2;
-                        rx = (shape.x2 - shape.x1) / 2;
-                        ry = (shape.y2 - shape.y1) / 2;
-                      }
-
-                      // 等距生成12个时钟位置：12'在顶部(-π/2)，顺时针依次1'…11'
-                      // 这样 12'/3'/6'/9' 精确落在上/右/下/左四个正方向
-                      const CLOCK_LABELS = ["12'", "1'", "2'", "3'", "4'", "5'", "6'", "7'", "8'", "9'", "10'", "11'"];
-                      const clockPoints = CLOCK_LABELS.map((label, i) => {
-                        const angle = -Math.PI / 2 + (2 * Math.PI * i / 12);
-                        return { label, x: cx + rx * Math.cos(angle), y: cy + ry * Math.sin(angle) };
+                      const corrO = orientationFromCorrection(
+                        selectedFile?.CorrectionRotation,
+                        selectedFile?.CorrectionFlip
+                      );
+                      const rawW = trueImageW > 0 ? trueImageW : imgSize.w;
+                      const rawH = trueImageH > 0 ? trueImageH : imgSize.h;
+                      const {
+                        ellCx,
+                        ellCy,
+                        ellRx,
+                        ellRy,
+                        clockPoints: dispClockPts,
+                      } = buildViewEllipseClockPoints({
+                        shape,
+                        rawW,
+                        rawH,
+                        widthRatio,
+                        heightRatio,
+                        corrOrientation: corrO,
+                        viewOrientation,
+                        scale,
                       });
-
-                      // 将时钟点转换到显示坐标，供椭圆轮廓和时钟点共用
-                      const dispClockPts = clockPoints.map(pt => {
-                        let kx = pt.x, ky = pt.y;
-                        if (needsInverse && rimgW > 0 && rimgH > 0) {
-                          const t = inverseTransformPoint(kx, ky, rimgW, rimgH, corrRotation, corrFlipH);
-                          kx = t.x; ky = t.y;
-                        }
-                        return {
-                          label: pt.label,
-                          x: widthRatio > 0 ? kx / widthRatio : kx,
-                          y: heightRatio > 0 ? ky / heightRatio : ky
-                        };
-                      });
-                      // 从显示坐标还原椭圆参数，用于绘制椭圆轮廓
-                      const allDx = dispClockPts.map(p => p.x);
-                      const allDy = dispClockPts.map(p => p.y);
-                      const ellCx = (Math.max(...allDx) + Math.min(...allDx)) / 2;
-                      const ellCy = (Math.max(...allDy) + Math.min(...allDy)) / 2;
-                      const ellRx = (Math.max(...allDx) - Math.min(...allDx)) / 2;
-                      const ellRy = (Math.max(...allDy) - Math.min(...allDy)) / 2;
 
                       return (
                         <g key={`weld-loc-${idx}`}>
@@ -4993,8 +5006,6 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                           {/* 时钟位置点：12'/3'/6'/9' 为主方向（较大），其余等距插值 */}
                           {dispClockPts.map((pt, ki) => {
                             const isCardinal = ki % 3 === 0; // 12', 3', 6', 9'
-                            const tx = pt.x + 6 / scale;
-                            const ty = pt.y - 4 / scale;
                             return (
                               <g key={ki}>
                                 <circle cx={pt.x} cy={pt.y}
@@ -5003,14 +5014,14 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                                   opacity={0.9}
                                 />
                                 <text
-                                  x={tx}
-                                  y={ty}
+                                  x={pt.tx}
+                                  y={pt.ty}
                                   fill={ki === 0 ? '#00e5ff' : '#fd0202'}
                                   fontSize={(isCardinal ? 13 : 11) / scale}
                                   fontWeight="bold"
                                   textAnchor="start"
                                   style={{ filter: 'drop-shadow(0 0 2px #000)' }}
-                                  transform={getScreenUprightTextTransform(tx, ty)}
+                                  transform={getScreenUprightTextTransform(pt.tx, pt.ty)}
                                 >
                                   {pt.label}
                                 </text>
@@ -5669,11 +5680,15 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                         strokeDasharray={ellipseState.mode === 'placing' ? '5 5' : 'none'}
                       />
 
-                      {/* B. 时钟系统刻度（刻度圆点在旋转g内，标签在外部以便抵消CSS旋转）
-                           startAngle = -π/2 - rotation_rad，使 12' 始终对应屏幕正上方方向 */}
+                      {/* B. 时钟系统刻度（刻度圆点在旋转g内，标签在外部以便抵消CSS旋转/翻转）
+                           保证 12' 始终在屏幕正上方、3' 在右、6' 在下、9' 在左（顺时针） */}
                       {Array.from({ length: 12 }).map((_, i) => {
-                        const startAngle = -Math.PI / 2 - (rotation * Math.PI / 180);
-                        const angle = startAngle + (i * (Math.PI / 6));
+                        const angle = getManualEllipseClockLocalAngle(
+                          i,
+                          rotation,
+                          flipH,
+                          ellipseState.shape!.rotation
+                        );
                         const px = ellipseState.shape!.rx * Math.cos(angle);
                         const py = ellipseState.shape!.ry * Math.sin(angle);
                         return (
@@ -5730,9 +5745,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                       const cosR = Math.cos(R);
                       const sinR = Math.sin(R);
 
-                      const startAngleLbl = -Math.PI / 2 - (rotation * Math.PI / 180);
                       return Array.from({ length: 12 }).map((_, i) => {
-                        const angle = startAngleLbl + (i * Math.PI / 6);
+                        const angle = getManualEllipseClockLocalAngle(i, rotation, flipH, R);
                         const minRadius = Math.min(shape.rx, shape.ry);
                         const labelOffset = Math.max(20, Math.min(40, minRadius * 0.15)) / scale;
                         // 局部坐标（g坐标系内）
@@ -5762,7 +5776,26 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 )}
 
                 {/* 6. 垂直成像绘制层 */}
-                {activeTool === 'positionSize' && positionSizeType === 'vertical' && verticalState.shape && (
+                {activeTool === 'positionSize' && positionSizeType === 'vertical' && verticalState.shape && (() => {
+                  const s = verticalState.shape;
+                  const { right, down, isAxesSwapped: vSwapped } = getScreenBasisInSvg(rotation, flipH);
+                  const horizR = vSwapped ? s.ry : s.rx;
+                  const toSvg = (screenDx: number, screenDy: number) => ({
+                    x: s.cx + screenDx * right.x + screenDy * down.x,
+                    y: s.cy + screenDx * right.y + screenDy * down.y,
+                  });
+                  const labelOffsetY = 25 / scale;
+
+                  // 5个屏幕水平位置：9'(最左), (8',10')(左中), (12',6')(中间), (2',4')(右中), 3'(最右)
+                  const positions = [
+                    { screenDx: -horizR, labels: ["9'"], color: "#ffcc00" },
+                    { screenDx: -horizR * 0.5, labels: ["8'", "10'"], color: "#ff6666" },
+                    { screenDx: 0, labels: ["12'", "6'"], color: "#ffcc00" },
+                    { screenDx: horizR * 0.5, labels: ["2'", "4'"], color: "#ff6666" },
+                    { screenDx: horizR, labels: ["3'"], color: "#ffcc00" },
+                  ];
+
+                  return (
                   <svg
                     viewBox={`0 0 ${imgSize.w} ${imgSize.h}`}
                     style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 15 }}
@@ -5770,10 +5803,10 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                     <g>
                       {/* A. 扁平椭圆本体 */}
                       <ellipse
-                        cx={verticalState.shape.cx}
-                        cy={verticalState.shape.cy}
-                        rx={verticalState.shape.rx}
-                        ry={verticalState.shape.ry}
+                        cx={s.cx}
+                        cy={s.cy}
+                        rx={s.rx}
+                        ry={s.ry}
                         fill="none"
                         stroke={verticalState.mode === 'placing' ? '#00ccff' : 'rgba(255, 255, 255, 0.3)'}
                         strokeWidth={verticalState.mode === 'placing' ? 2 / scale : 15 / scale}
@@ -5781,83 +5814,83 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                       />
 
                       {/* B. 垂直成像时钟刻度（重叠显示） */}
-                      {verticalState.mode === 'editing' && (() => {
-                        const s = verticalState.shape;
-                        const labelOffsetY = 25 / scale;
+                      {verticalState.mode === 'editing' && positions.map((pos, idx) => {
+                        const centerPt = toSvg(pos.screenDx, 0);
+                        const topDot = toSvg(pos.screenDx, -5 / scale);
+                        const botDot = toSvg(pos.screenDx, 5 / scale);
+                        const topLineEnd = toSvg(pos.screenDx, -(labelOffsetY - 5 / scale));
+                        const botLineEnd = toSvg(pos.screenDx, labelOffsetY - 5 / scale);
 
-                        // 5个位置：9', (8',10'), (12',6'), (2',4'), 3'
-                        const positions = [
-                          { x: s.cx - s.rx, labels: ["9'"], color: "#ffcc00" },                    // 最左：9'
-                          { x: s.cx - s.rx * 0.5, labels: ["8'", "10'"], color: "#ff6666" },       // 左中：8' 和 10' 重叠
-                          { x: s.cx, labels: ["12'", "6'"], color: "#ffcc00" },                    // 中间：12' 和 6' 重叠
-                          { x: s.cx + s.rx * 0.5, labels: ["2'", "4'"], color: "#ff6666" },        // 右中：2' 和 4' 重叠
-                          { x: s.cx + s.rx, labels: ["3'"], color: "#ffcc00" }                     // 最右：3'
-                        ];
-
-                        return positions.map((pos, idx) => (
+                        return (
                           <g key={`vertical-clock-${idx}`}>
                             {/* 刻度点 */}
                             {pos.labels.length === 1 ? (
-                              // 单个点
-                              <circle cx={pos.x} cy={s.cy} r={3 / scale} fill={pos.color} />
+                              <circle cx={centerPt.x} cy={centerPt.y} r={3 / scale} fill={pos.color} />
                             ) : (
-                              // 重叠的两个点（上下分开）
                               <>
-                                <circle cx={pos.x} cy={s.cy - 5 / scale} r={3 / scale} fill={pos.color} />
-                                <circle cx={pos.x} cy={s.cy + 5 / scale} r={3 / scale} fill={pos.color} />
+                                <circle cx={topDot.x} cy={topDot.y} r={3 / scale} fill={pos.color} />
+                                <circle cx={botDot.x} cy={botDot.y} r={3 / scale} fill={pos.color} />
                               </>
                             )}
 
-                            {/* 标签文字 */}
-                            {pos.labels.map((label, labelIdx) => (
-                              <text
-                                key={`label-${labelIdx}`}
-                                x={pos.x}
-                                y={s.cy + (pos.labels.length === 1 ? -labelOffsetY : (labelIdx === 0 ? -labelOffsetY : labelOffsetY + 10 / scale))}
-                                fill={pos.color}
-                                fontSize={pos.labels.length === 1 ? 20 / scale : 16 / scale}
-                                fontWeight="bold"
-                                textAnchor="middle"
-                              >
-                                {label}
-                              </text>
-                            ))}
+                            {/* 标签文字（屏幕正向） */}
+                            {pos.labels.map((label, labelIdx) => {
+                              const screenDy = (pos.labels.length === 1 || labelIdx === 0)
+                                ? -labelOffsetY
+                                : labelOffsetY;
+                              const lblPt = toSvg(pos.screenDx, screenDy);
+                              return (
+                                <text
+                                  key={`label-${labelIdx}`}
+                                  x={lblPt.x}
+                                  y={lblPt.y}
+                                  fill={pos.color}
+                                  fontSize={pos.labels.length === 1 ? 20 / scale : 16 / scale}
+                                  fontWeight="bold"
+                                  textAnchor="middle"
+                                  dominantBaseline="middle"
+                                  transform={getScreenUprightTextTransform(lblPt.x, lblPt.y)}
+                                >
+                                  {label}
+                                </text>
+                              );
+                            })}
 
                             {/* 重叠位置的连接线 */}
                             {pos.labels.length > 1 && (
                               <>
                                 <line
-                                  x1={pos.x} y1={s.cy - 5 / scale}
-                                  x2={pos.x} y2={s.cy - labelOffsetY + 5 / scale}
+                                  x1={topDot.x} y1={topDot.y}
+                                  x2={topLineEnd.x} y2={topLineEnd.y}
                                   stroke={pos.color} strokeWidth={1 / scale}
                                 />
                                 <line
-                                  x1={pos.x} y1={s.cy + 5 / scale}
-                                  x2={pos.x} y2={s.cy + labelOffsetY - 5 / scale}
+                                  x1={botDot.x} y1={botDot.y}
+                                  x2={botLineEnd.x} y2={botLineEnd.y}
                                   stroke={pos.color} strokeWidth={1 / scale}
                                 />
                               </>
                             )}
                           </g>
-                        ));
-                      })()}
+                        );
+                      })}
 
-                      {/* C. 控制手柄（仅编辑模式，只有左右两个） */}
+                      {/* C. 控制手柄（仅编辑模式，只有屏幕左右两个） */}
                       {verticalState.mode === 'editing' && (
                         <g>
                           {/* 辅助框 */}
                           <ellipse
-                            cx={verticalState.shape.cx}
-                            cy={verticalState.shape.cy}
-                            rx={verticalState.shape.rx}
-                            ry={verticalState.shape.ry}
+                            cx={s.cx}
+                            cy={s.cy}
+                            rx={s.rx}
+                            ry={s.ry}
                             fill="none" stroke="#00ff00" strokeWidth={1 / scale} strokeDasharray="5 3"
                           />
 
-                          {/* 左右拉伸手柄 */}
+                          {/* 屏幕左右拉伸手柄 */}
                           {[
-                            { x: verticalState.shape.cx - verticalState.shape.rx, y: verticalState.shape.cy },  // 9' 位置（左）
-                            { x: verticalState.shape.cx + verticalState.shape.rx, y: verticalState.shape.cy }   // 3' 位置（右）
+                            toSvg(-horizR, 0),  // 9' 位置（屏幕最左）
+                            toSvg(horizR, 0)    // 3' 位置（屏幕最右）
                           ].map((pt, idx) => (
                             <rect
                               key={`handle-${idx}`}
@@ -5872,7 +5905,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                       )}
                     </g>
                   </svg>
-                )}
+                  );
+                })()}
 
                 {/* 7. 定位标记成像绘制层（十字线） - 复用设置坐标原点的 tempOrigin */}
                 {activeTool === 'positionSize' && positionSizeType === 'positioning' && tempOrigin && (

@@ -4,6 +4,12 @@ import {
   parseDefectOrigin,
   parseWeldLocationShapes,
 } from "./imageEditorDefectHydration";
+import {
+  IDENTITY_ORIENTATION,
+  flipOrientationH,
+  flipOrientationV,
+  rotateOrientation,
+} from "./orientation";
 
 describe("imageEditorDefectHydration", () => {
   it("parses weld location and defect origin payloads defensively", () => {
@@ -225,5 +231,90 @@ describe("imageEditorDefectHydration", () => {
     expect(result.rects[1].size).toBe("6.40mm");
     expect(result.circles[0].size).toBe("40.00px");
     expect(result.circles[1].size).toBe("2点");
+  });
+
+  it("recalculates auto defect clock and linear positions in saved viewOrientation", () => {
+    const weldShapes = [
+      {
+        x1: 100,
+        y1: 100,
+        x2: 300,
+        y2: 200,
+        keypoints: [
+          { x: 200, y: 100 },
+          { x: 300, y: 150 },
+          { x: 200, y: 200 },
+          { x: 100, y: 150 },
+        ],
+      },
+    ];
+
+    // Defect 1 center (280, 140) -> normalized (0.8, -0.2) -> phi ≈ -14° -> 2'-3' in identity
+    // Defect 2 center (220, 110) -> normalized (0.2, -0.8) -> phi ≈ -76° -> 12'-1' in identity
+    const defectRecords = [
+      {
+        DefectRecordId: "d-23",
+        TaskFileId: "tf-1",
+        DefectName: "裂纹(A)",
+        Position: "",
+        Size: "",
+        Grade: "",
+        Remark: "",
+        Geometry: JSON.stringify({ type: "circle", x: 280, y: 140, r: 5 }),
+      },
+      {
+        DefectRecordId: "d-121",
+        TaskFileId: "tf-1",
+        DefectName: "裂纹(A)",
+        Position: "",
+        Size: "",
+        Grade: "",
+        Remark: "",
+        Geometry: JSON.stringify({ type: "circle", x: 220, y: 110, r: 5 }),
+      },
+    ];
+
+    const runWithView = (viewOrientation: typeof IDENTITY_ORIENTATION) =>
+      hydrateDefectRecords({
+        defectRecords,
+        weldShapes,
+        originPoint: null,
+        pixelRatio: 0,
+        hasPixelCalibration: false,
+        defectTypes: [],
+        corrOrientation: IDENTITY_ORIENTATION,
+        viewOrientation,
+      }).circles.map((c) => c.position);
+
+    expect(runWithView(IDENTITY_ORIENTATION)).toEqual(["2'-3'", "12'-1'"]);
+    expect(runWithView(flipOrientationH(IDENTITY_ORIENTATION))).toEqual(["9'-10'", "11'-12'"]);
+    expect(runWithView(flipOrientationV(IDENTITY_ORIENTATION))).toEqual(["3'-4'", "5'-6'"]);
+    expect(runWithView(rotateOrientation(IDENTITY_ORIENTATION, 90))).toEqual(["5'-6'", "3'-4'"]);
+    expect(runWithView(rotateOrientation(IDENTITY_ORIENTATION, -90))).toEqual(["11'-12'", "9'-10'"]);
+    expect(runWithView(rotateOrientation(IDENTITY_ORIENTATION, 180))).toEqual(["8'-9'", "6'-7'"]);
+
+    // Verify linear position is also computed in viewOrientation under horizontal flip
+    const linearFlipped = hydrateDefectRecords({
+      defectRecords: [
+        {
+          DefectRecordId: "rect-lin",
+          TaskFileId: "tf-1",
+          DefectName: "裂纹(A)",
+          Position: "",
+          Size: "",
+          Grade: "",
+          Remark: "",
+          Geometry: JSON.stringify({ type: "rect", x: 120, y: 50, w: 30, h: 10 }),
+        },
+      ],
+      weldShapes: [],
+      originPoint: { x: 100, y: 50 },
+      pixelRatio: 0,
+      hasPixelCalibration: false,
+      defectTypes: [],
+      corrOrientation: IDENTITY_ORIENTATION,
+      viewOrientation: flipOrientationH(IDENTITY_ORIENTATION),
+    });
+    expect(linearFlipped.rects[0].position).toBe("+->-50~-20px");
   });
 });

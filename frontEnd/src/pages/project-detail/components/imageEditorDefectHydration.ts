@@ -4,6 +4,12 @@ import {
   isAutoCalculatedSize,
   isLegacyAreaSize,
 } from "./defectStandardSizing";
+import {
+  IDENTITY_ORIENTATION,
+  type Orientation,
+  applyOrientationToPoint,
+  unapplyOrientationFromPoint,
+} from "./orientation";
 
 export interface ParsedWeldLocationShape {
   x1: number;
@@ -63,6 +69,8 @@ interface HydrateDefectRecordsParams {
   pixelRatio: number;
   hasPixelCalibration: boolean;
   defectTypes: DefectTypeColor[];
+  corrOrientation?: Orientation;
+  viewOrientation?: Orientation;
 }
 
 interface ParsedPosition {
@@ -155,6 +163,8 @@ export function hydrateDefectRecords({
   pixelRatio,
   hasPixelCalibration,
   defectTypes,
+  corrOrientation = IDENTITY_ORIENTATION,
+  viewOrientation = IDENTITY_ORIENTATION,
 }: HydrateDefectRecordsParams): {
   rects: HydratedSavedRect[];
   circles: HydratedSavedCircle[];
@@ -181,14 +191,21 @@ export function hydrateDefectRecords({
     if (originPoint && parsedPosition.mode === "auto") {
       linearPosition = recalculateLinearPosition(
         geometry,
-        originPoint.x,
+        originPoint,
         pixelRatio,
-        originLabel
+        originLabel,
+        corrOrientation,
+        viewOrientation
       );
     }
 
     if (weldShapes.length > 0 && parsedPosition.mode === "auto") {
-      clockPosition = recalculateClockPosition(geometry, weldShapes);
+      clockPosition = recalculateClockPosition(
+        geometry,
+        weldShapes,
+        corrOrientation,
+        viewOrientation
+      );
     }
 
     const position =
@@ -283,29 +300,71 @@ function calculateDisplaySize(
   });
 }
 
+function correctedToViewRelativePoint(
+  x: number,
+  y: number,
+  corrOrientation: Orientation,
+  viewOrientation: Orientation
+): { x: number; y: number } {
+  const raw = unapplyOrientationFromPoint(x, y, 1, 1, corrOrientation);
+  return applyOrientationToPoint(raw.x, raw.y, 1, 1, viewOrientation);
+}
+
 function recalculateLinearPosition(
   geometry: ParsedGeometry,
-  originX: number,
+  originPoint: { x: number; y: number },
   pixelRatio: number,
-  originLabel: string
+  originLabel: string,
+  corrOrientation: Orientation,
+  viewOrientation: Orientation
 ): string {
   if (!geometry) return "";
 
+  const viewOrigin = correctedToViewRelativePoint(
+    originPoint.x,
+    originPoint.y,
+    corrOrientation,
+    viewOrientation
+  );
+
   if (geometry.type === "rect" && geometry.w != null) {
+    const x1 = geometry.x ?? 0;
+    const y1 = geometry.y ?? 0;
+    const p1 = correctedToViewRelativePoint(x1, y1, corrOrientation, viewOrientation);
+    const p2 = correctedToViewRelativePoint(
+      x1 + geometry.w,
+      y1 + (geometry.h ?? 0),
+      corrOrientation,
+      viewOrientation
+    );
     return formatDefectPosition(
-      geometry.x ?? 0,
-      (geometry.x ?? 0) + geometry.w,
-      originX,
+      Math.min(p1.x, p2.x),
+      Math.max(p1.x, p2.x),
+      viewOrigin.x,
       pixelRatio,
       originLabel
     );
   }
 
   if (geometry.type === "circle" && geometry.r != null) {
+    const cx = geometry.x ?? 0;
+    const cy = geometry.y ?? 0;
+    const p1 = correctedToViewRelativePoint(
+      cx - geometry.r,
+      cy - geometry.r,
+      corrOrientation,
+      viewOrientation
+    );
+    const p2 = correctedToViewRelativePoint(
+      cx + geometry.r,
+      cy + geometry.r,
+      corrOrientation,
+      viewOrientation
+    );
     return formatDefectPosition(
-      (geometry.x ?? 0) - geometry.r,
-      (geometry.x ?? 0) + geometry.r,
-      originX,
+      Math.min(p1.x, p2.x),
+      Math.max(p1.x, p2.x),
+      viewOrigin.x,
       pixelRatio,
       originLabel
     );
@@ -316,11 +375,14 @@ function recalculateLinearPosition(
     Array.isArray(geometry.points) &&
     geometry.points.length >= 1
   ) {
-    const xs = geometry.points.map((point) => point.x);
+    const xs = geometry.points.map(
+      (point) =>
+        correctedToViewRelativePoint(point.x, point.y, corrOrientation, viewOrientation).x
+    );
     return formatDefectPosition(
       Math.min(...xs),
       Math.max(...xs),
-      originX,
+      viewOrigin.x,
       pixelRatio,
       originLabel
     );
@@ -331,7 +393,9 @@ function recalculateLinearPosition(
 
 function recalculateClockPosition(
   geometry: ParsedGeometry,
-  weldShapes: ParsedWeldLocationShape[]
+  weldShapes: ParsedWeldLocationShape[],
+  corrOrientation: Orientation,
+  viewOrientation: Orientation
 ): string {
   if (!geometry) return "";
 
@@ -341,13 +405,32 @@ function recalculateClockPosition(
   const ellipse = getNearestEllipseParams(weldShapes, center.x, center.y);
   if (!ellipse) return "";
 
-  return getClockPositionLabel(
+  const viewCenter = correctedToViewRelativePoint(
     center.x,
     center.y,
-    ellipse.cx,
-    ellipse.cy,
-    ellipse.rx,
-    ellipse.ry
+    corrOrientation,
+    viewOrientation
+  );
+  const ep1 = correctedToViewRelativePoint(
+    ellipse.cx - ellipse.rx,
+    ellipse.cy - ellipse.ry,
+    corrOrientation,
+    viewOrientation
+  );
+  const ep2 = correctedToViewRelativePoint(
+    ellipse.cx + ellipse.rx,
+    ellipse.cy + ellipse.ry,
+    corrOrientation,
+    viewOrientation
+  );
+
+  return getClockPositionLabel(
+    viewCenter.x,
+    viewCenter.y,
+    (ep1.x + ep2.x) / 2,
+    (ep1.y + ep2.y) / 2,
+    Math.abs(ep2.x - ep1.x) / 2,
+    Math.abs(ep2.y - ep1.y) / 2
   );
 }
 
