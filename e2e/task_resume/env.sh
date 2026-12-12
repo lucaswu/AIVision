@@ -39,6 +39,7 @@ start_gw() {
     -e STORAGE_RESULT_DIR=/app/data/results \
     -e AI_SERVICES_INFERENCE_URL=http://127.0.0.1:18100 -e AI_SERVICES_OCR_INFERENCE_URL=http://127.0.0.1:18100 \
     -e AI_SERVICES_VISION_BATCH_SIZE=50 -e AI_SERVICES_VISION_MIN_FREE_DISK_MB=0 \
+    -e AI_SERVICES_VISION_SUBMIT_WAIT_SECONDS=8 \
     -e STORAGE_RESULT_CLEANUP_ENABLED=false \
     eclipse-temurin:17-jre-jammy java -Xmx1g -jar /app/app.jar >/dev/null
   wait_gw

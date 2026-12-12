@@ -7,6 +7,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 
@@ -34,6 +35,7 @@ class AiServiceClientTest {
         ReflectionTestUtils.setField(client, "restTemplate", restTemplate);
         ReflectionTestUtils.setField(client, "inferenceServiceUrl", BASE);
         ReflectionTestUtils.setField(client, "timeoutMinutes", 1);
+        client.submitRetryIntervalMs = 1;
         when(restTemplate.postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class)))
             .thenReturn(ResponseEntity.ok("{\"status\":\"accepted\"}"));
     }
@@ -123,16 +125,69 @@ class AiServiceClientTest {
         assertEquals(TaskErrorClassifier.INFERENCE_UNAVAILABLE, TaskErrorClassifier.classify(ex).getCode());
     }
 
+    private static HttpServerErrorException runtimeNotReady() {
+        return HttpServerErrorException.create(HttpStatus.SERVICE_UNAVAILABLE, "Service Unavailable", null,
+            "{\"detail\":\"RUNTIME_NOT_READY: no active, prewarmed runtime set\"}".getBytes(), null);
+    }
+
+    private void completesWithOneResult(String id) {
+        statusSequence(id, "{\"status\":\"completed\",\"progress\":1,\"total\":1}");
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/result"), eq(String.class)))
+            .thenReturn(ResponseEntity.ok("{\"results\":[{\"image_path\":\"/app/data/files/p/a.dcm\",\"rois\":[]}]}"));
+    }
+
     @Test
-    void runBatchInference_SubmitRejectedRuntimeNotReady_ShouldClassifyAsModelNotReady() {
+    void runBatchInference_SubmitRuntimeNotReadyBeyondWait_ShouldClassifyAsModelNotReady() {
+        client.submitWaitSeconds = 0;
         when(restTemplate.postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class)))
-            .thenThrow(org.springframework.web.client.HttpServerErrorException.create(HttpStatus.SERVICE_UNAVAILABLE,
-                "Service Unavailable", null,
-                "{\"detail\":\"RUNTIME_NOT_READY: no active set\"}".getBytes(), null));
+            .thenThrow(runtimeNotReady());
 
         RuntimeException ex = assertThrows(RuntimeException.class,
             () -> client.runBatchInference(List.of("/p/a.dcm"), "task-6-b1", null, null, null));
 
         assertEquals(TaskErrorClassifier.MODEL_NOT_READY, TaskErrorClassifier.classify(ex).getCode());
+    }
+
+    @Test
+    void runBatchInference_SubmitWhileModelWarmingUp_ShouldWaitAndSucceed() {
+        // 现场复现：推理服务重启后预热约 1 分钟，期间点“继续执行”收到 503 RUNTIME_NOT_READY
+        String id = "task-7-b1";
+        when(restTemplate.postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class)))
+            .thenThrow(runtimeNotReady(), runtimeNotReady())
+            .thenReturn(ResponseEntity.ok("{\"status\":\"accepted\"}"));
+        completesWithOneResult(id);
+
+        AiServiceClient.BatchInferenceResult result = client.runBatchInference(List.of("/p/a.dcm"), id, null, null, null);
+
+        assertTrue(result.getResults().containsKey("/p/a.dcm"), "模型就绪后应正常提交并拿到结果");
+        verify(restTemplate, times(3)).postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class));
+    }
+
+    @Test
+    void runBatchInference_SubmitWhileContainerRestarting_ShouldWaitAndSucceed() {
+        String id = "task-8-b1";
+        when(restTemplate.postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class)))
+            .thenThrow(new ResourceAccessException("I/O error on POST request: Connection refused"))
+            .thenThrow(HttpServerErrorException.create(HttpStatus.BAD_GATEWAY, "Bad Gateway", null, null, null))
+            .thenReturn(ResponseEntity.ok("{\"status\":\"accepted\"}"));
+        completesWithOneResult(id);
+
+        AiServiceClient.BatchInferenceResult result = client.runBatchInference(List.of("/p/a.dcm"), id, null, null, null);
+
+        assertTrue(result.getResults().containsKey("/p/a.dcm"));
+        verify(restTemplate, times(3)).postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class));
+    }
+
+    @Test
+    void runBatchInference_SubmitInternalError_ShouldNotRetry() {
+        when(restTemplate.postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class)))
+            .thenThrow(HttpServerErrorException.create(HttpStatus.INTERNAL_SERVER_ERROR, "Internal Server Error", null,
+                "{\"detail\":\"OSError: [Errno 28] No space left on device\"}".getBytes(), null));
+
+        RuntimeException ex = assertThrows(RuntimeException.class,
+            () -> client.runBatchInference(List.of("/p/a.dcm"), "task-9-b1", null, null, null));
+
+        assertEquals(TaskErrorClassifier.DISK_FULL, TaskErrorClassifier.classify(ex).getCode());
+        verify(restTemplate, times(1)).postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class));
     }
 }

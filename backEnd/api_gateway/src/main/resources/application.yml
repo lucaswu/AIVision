@@ -63,6 +63,8 @@ ai-services:
     batch-size: ${AI_SERVICES_VISION_BATCH_SIZE:50}
     # 每批开始前要求暂存/结果目录所在磁盘至少保留的空间（MB），负数关闭预检
     min-free-disk-mb: ${AI_SERVICES_VISION_MIN_FREE_DISK_MB:1024}
+    # 提交推理任务时推理服务未就绪（预热中/重启中/连不上）最多等待的秒数，超时再判任务失败
+    submit-wait-seconds: ${AI_SERVICES_VISION_SUBMIT_WAIT_SECONDS:180}
     # 推理模式配置
     inference-mode: ${AI_SERVICES_INFERENCE_MODE:det}
     device: ${AI_SERVICES_DEVICE:cuda:0}

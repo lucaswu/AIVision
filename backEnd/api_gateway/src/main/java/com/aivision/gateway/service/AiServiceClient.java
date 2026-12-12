@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 
@@ -77,6 +78,13 @@ public class AiServiceClient {
     private static final long MODEL_SWITCH_RETRY_INITIAL_BACKOFF_MS = 2000;
     private static final long MODEL_SWITCH_RETRY_MAX_BACKOFF_MS = 10000;
 
+    // 推理服务重启后需要约 1 分钟预热模型，期间提交会返回 503 RUNTIME_NOT_READY，
+    // 容器刚起来时还可能 502/连接被拒。提交时在这个窗口内持续等待重试，
+    // 用户在推理服务重启后立即点“继续执行”也能直接跑通；超时仍未就绪再判任务失败。
+    @Value("${ai-services.vision-ai.submit-wait-seconds:180}")
+    long submitWaitSeconds = 180;
+    long submitRetryIntervalMs = 3_000;
+
     // 缓存的类别名称
     private List<String> cachedClassNames = null;
 
@@ -106,30 +114,78 @@ public class AiServiceClient {
                 && e.getResponseBodyAsString().contains("MODEL_SWITCH_IN_PROGRESS");
     }
 
+    /** 推理服务暂时不可用（未就绪/正在重启/连不上），值得等待重试；500 等其余错误不重试 */
+    static boolean isTransientlyUnavailable(Exception e) {
+        if (e instanceof ResourceAccessException) {
+            return true;
+        }
+        if (e instanceof HttpServerErrorException) {
+            int code = ((HttpServerErrorException) e).getRawStatusCode();
+            return code == 502 || code == 503 || code == 504;
+        }
+        return false;
+    }
+
     /**
-     * 提交任务，遇到 MODEL_SWITCH_IN_PROGRESS（409）时按退避重试；其余错误原样抛出。
+     * 提交任务：
+     * - MODEL_SWITCH_IN_PROGRESS（409）按退避重试，最多 MODEL_SWITCH_RETRY_MAX_ATTEMPTS 次；
+     * - 推理服务未就绪/重启中（503/502/504/连接失败）在 submitWaitSeconds 内持续等待重试；
+     * 其余错误原样抛出。
      */
     private ResponseEntity<String> submitWithModelSwitchRetry(
             String url, HttpEntity<Map<String, Object>> entity, String taskId) {
         long backoffMs = MODEL_SWITCH_RETRY_INITIAL_BACKOFF_MS;
-        for (int attempt = 1; ; attempt++) {
+        int switchAttempt = 0;
+        long unavailableSince = -1;
+        while (true) {
             try {
-                return restTemplate.postForEntity(url, entity, String.class);
+                ResponseEntity<String> response = restTemplate.postForEntity(url, entity, String.class);
+                if (unavailableSince >= 0) {
+                    logger.info("推理服务已就绪，任务提交成功: taskId={}, 等待了 {} 秒",
+                        taskId, (System.currentTimeMillis() - unavailableSince) / 1000);
+                }
+                return response;
             } catch (HttpClientErrorException e) {
-                if (!isModelSwitchInProgress(e) || attempt >= MODEL_SWITCH_RETRY_MAX_ATTEMPTS) {
+                switchAttempt++;
+                if (!isModelSwitchInProgress(e) || switchAttempt >= MODEL_SWITCH_RETRY_MAX_ATTEMPTS) {
                     throw e;
                 }
                 logger.warn("模型正在切换（MODEL_SWITCH_IN_PROGRESS），{}ms 后重试提交任务: taskId={}, attempt={}/{}",
-                        backoffMs, taskId, attempt, MODEL_SWITCH_RETRY_MAX_ATTEMPTS);
-                try {
-                    Thread.sleep(backoffMs);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+                        backoffMs, taskId, switchAttempt, MODEL_SWITCH_RETRY_MAX_ATTEMPTS);
+                sleepBeforeRetry(backoffMs, e);
+                backoffMs = Math.min(backoffMs * 2, MODEL_SWITCH_RETRY_MAX_BACKOFF_MS);
+            } catch (HttpServerErrorException | ResourceAccessException e) {
+                if (!isTransientlyUnavailable(e)) {
                     throw e;
                 }
-                backoffMs = Math.min(backoffMs * 2, MODEL_SWITCH_RETRY_MAX_BACKOFF_MS);
+                long now = System.currentTimeMillis();
+                if (unavailableSince < 0) {
+                    unavailableSince = now;
+                }
+                long waitedMs = now - unavailableSince;
+                if (waitedMs >= submitWaitSeconds * 1000L) {
+                    logger.warn("等待推理服务就绪超时（{} 秒），放弃提交: taskId={}", submitWaitSeconds, taskId);
+                    throw e;
+                }
+                logger.warn("推理服务暂未就绪，{}ms 后重试提交: taskId={}, 已等待 {}/{} 秒, 原因={}",
+                        submitRetryIntervalMs, taskId, waitedMs / 1000, submitWaitSeconds, shortReason(e));
+                sleepBeforeRetry(submitRetryIntervalMs, e);
             }
         }
+    }
+
+    private static void sleepBeforeRetry(long ms, RuntimeException cause) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw cause;
+        }
+    }
+
+    private static String shortReason(Exception e) {
+        String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        return msg.length() > 200 ? msg.substring(0, 200) + "..." : msg;
     }
 
     /**

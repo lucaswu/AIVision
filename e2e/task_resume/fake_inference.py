@@ -21,6 +21,7 @@ DEFAULT_CFG = {
     "forget_on_call": None,        # 第 N 次提交后状态接口返回 404（模拟推理服务重启）
     "file_errors": {},             # 文件名 -> 错误信息
     "omit_files": [],              # 这些文件不返回结果
+    "not_ready_submits": 0,        # 接下来 N 次提交返回 503 RUNTIME_NOT_READY（模拟模型预热中）
 }
 STATE["cfg"] = dict(DEFAULT_CFG)
 
@@ -54,11 +55,16 @@ class Handler(BaseHTTPRequestHandler):
                     STATE["submits"].clear()
                     STATE["deletes"].clear()
                     STATE["submit_count"] = 0
+                    STATE["rejected"] = 0
                 STATE["cfg"].update(body)
             return self._send(200, {"ok": True, "cfg": STATE["cfg"]})
         if self.path == "/inference/submit":
             body = self._body()
             with LOCK:
+                if STATE["cfg"]["not_ready_submits"] > 0:
+                    STATE["cfg"]["not_ready_submits"] -= 1
+                    STATE["rejected"] = STATE.get("rejected", 0) + 1
+                    return self._send(503, {"detail": "RUNTIME_NOT_READY: no active, prewarmed runtime set"})
                 STATE["submit_count"] += 1
                 n = STATE["submit_count"]
                 cfg = dict(STATE["cfg"])
@@ -78,7 +84,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"runtime_state": "active"})
         if self.path == "/control/log":
             with LOCK:
-                return self._send(200, {"submits": STATE["submits"], "deletes": STATE["deletes"]})
+                return self._send(200, {"submits": STATE["submits"], "deletes": STATE["deletes"],
+                                        "rejected": STATE.get("rejected", 0)})
         parts = self.path.strip("/").split("/")
         if len(parts) == 3 and parts[0] == "inference":
             task_id, action = parts[1], parts[2]

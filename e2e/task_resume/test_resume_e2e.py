@@ -250,6 +250,32 @@ def scenario_inference_down(pid, did):
     check(t["Status"] == "completed", "推理服务恢复后继续执行完成")
 
 
+def scenario_wait_for_inference_ready(pid, did):
+    print("\n[5b] 推理服务预热中/重启中提交：网关等待就绪后自动提交，无需人工继续执行")
+    fake(reset=True, not_ready_submits=2)
+    tid = submit(pid, did, "模型预热中")
+    t = wait_status(pid, tid, {"completed", "failed"})
+    check(t["Status"] == "completed", f"503 RUNTIME_NOT_READY 两次后自动提交成功: {t['Status']} {t.get('ErrorMessage')}")
+    check(fake_log()["rejected"] == 2, f"预热期间的提交被拒 {fake_log()['rejected']} 次后重试")
+
+    # 推理服务进程不在（连接被拒），几秒后起来：任务应自动接上
+    sh("stop_fake")
+    tid = submit(pid, did, "推理服务重启中")
+    time.sleep(4)
+    check(task_info(pid, tid)["Status"] in ("pending", "processing"), "等待期间任务仍在进行中，未被判失败")
+    sh("start_fake")
+    fake(reset=True)
+    t = wait_status(pid, tid, {"completed", "failed"})
+    check(t["Status"] == "completed", f"推理服务起来后自动完成: {t['Status']} {t.get('ErrorMessage')}")
+
+    # 超过等待上限仍未就绪：判为模型未就绪
+    fake(reset=True, not_ready_submits=1000)
+    tid = submit(pid, did, "模型一直未就绪")
+    t = wait_status(pid, tid, {"completed", "failed"})
+    check(t["Status"] == "failed" and t.get("ErrorCode") == "MODEL_NOT_READY", f"等待超时判 MODEL_NOT_READY: {t.get('ErrorCode')}")
+    fake(reset=True)
+
+
 def scenario_inference_restarted(pid, did):
     print("\n[6] 推理服务执行中重启（任务丢失 404）→ INFERENCE_RESTARTED")
     fake(reset=True, forget_on_call=2, batch_seconds=1.0)
@@ -332,7 +358,8 @@ def main():
     print(f"项目 {pid}，已上传 120 张")
 
     for fn in (scenario_batches, scenario_midway_disk_full_then_resume, scenario_single_file_error,
-               scenario_missing_result, scenario_inference_down, scenario_inference_restarted,
+               scenario_missing_result, scenario_inference_down, scenario_wait_for_inference_ready,
+               scenario_inference_restarted,
                scenario_gateway_restart, scenario_guards):
         try:
             fn(pid, did)

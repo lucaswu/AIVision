@@ -84,7 +84,7 @@ public final class TaskErrorClassifier {
             case INFERENCE_UNAVAILABLE:
                 return "无法连接推理服务。请检查推理服务（ai-detection-inference）是否正常运行，" + RESUME_HINT;
             case MODEL_NOT_READY:
-                return "推理模型未就绪或正在切换模型。请稍后或在模型激活完成后，" + RESUME_HINT;
+                return "推理模型未就绪或正在切换模型，等待数分钟后仍不可用。请确认模型已激活、推理服务运行正常后，" + RESUME_HINT;
             case INFERENCE_RESTARTED:
                 return "推理服务在执行过程中重启，当前批次结果丢失。" + RESUME_HINT;
             case GPU_OOM:
