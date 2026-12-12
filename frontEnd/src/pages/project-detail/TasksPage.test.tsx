@@ -91,6 +91,19 @@ describe("TasksPage 失败任务", () => {
     expect(screen.getByText(/已完成 600\/1000 张/)).toBeInTheDocument();
   });
 
+  it("执行中按已处理张数显示，与百分比同一口径", async () => {
+    renderPage([
+      {
+        ...baseTask, Id: "t-run", Name: "运行中任务", Status: "processing", Progress: 23,
+        FileCount: 13, ProcessedFiles: 3, SuccessFiles: 0, ErrorCode: undefined, ErrorMessage: undefined,
+      },
+    ]);
+
+    expect(await screen.findByText("已处理 3/13 张")).toBeInTheDocument();
+    expect(screen.getByText("23%")).toBeInTheDocument();
+    expect(screen.queryByText(/已完成 0\/13 张/)).not.toBeInTheDocument();
+  });
+
   it("点击继续执行，确认后只调用 resume 接口", async () => {
     const user = userEvent.setup();
     renderPage([baseTask]);

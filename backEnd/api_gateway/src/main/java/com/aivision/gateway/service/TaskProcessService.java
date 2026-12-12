@@ -34,7 +34,6 @@ import java.util.stream.Collectors;
 public class TaskProcessService {
     
     private static final Logger logger = LoggerFactory.getLogger(TaskProcessService.class);
-    private static final int RUNNING_PROGRESS_BASELINE = 12;
     private static final int DEFAULT_BATCH_SIZE = 50;
     private final ObjectMapper objectMapper = new ObjectMapper();
     
@@ -177,7 +176,7 @@ public class TaskProcessService {
         AiServiceClient.BatchInferenceResult batchResult = aiServiceClient.runBatchInference(paths, inferenceTaskId,
             processedInBatch -> updateProgress(taskId, doneBeforeBatch + processedInBatch, allTaskFiles.size()),
             errorLogs -> appendErrorDetail(taskId, errorLogs),
-            (status, stage, progress, total, currentFile) -> updateStageProgress(taskId, stage, progress));
+            null);
 
         int successCount = 0;
         String firstError = null;
@@ -381,7 +380,7 @@ public class TaskProcessService {
         task.setSuccessFiles(success);
         task.setFailedFiles(failed);
         task.setProcessedFiles(processed);
-        task.setProgress(Math.max(safeProgress(task), mapProcessedFilesToProgress(processed, allTaskFiles.size())));
+        task.setProgress(mapProcessedFilesToProgress(processed, allTaskFiles.size()));
     }
 
     /**
@@ -406,10 +405,6 @@ public class TaskProcessService {
         task.setProgress(total == 0 ? 0 : Math.min(99, success * 100 / total));
     }
 
-    private static int safeProgress(Task task) {
-        return task.getProgress() == null ? 0 : task.getProgress();
-    }
-
     private void updateProgress(String taskId, int processedFiles, int totalFiles) {
         try {
             Task currentTask = taskRepository.findById(taskId).orElse(null);
@@ -418,32 +413,11 @@ public class TaskProcessService {
             }
             int processed = Math.min(processedFiles, totalFiles);
             currentTask.setProcessedFiles(processed);
-            // 推理全部完成但结果尚未落库时停在 99%，收尾完成后才到 100%
-            currentTask.setProgress(Math.min(99, Math.max(safeProgress(currentTask),
-                mapProcessedFilesToProgress(processed, totalFiles))));
+            currentTask.setProgress(mapProcessedFilesToProgress(processed, totalFiles));
             currentTask.setUpdatedAt(LocalDateTime.now());
             taskRepository.save(currentTask);
         } catch (Exception e) {
             logger.warn("更新进度失败: taskId={}", taskId);
-        }
-    }
-
-    private void updateStageProgress(String taskId, String stage, int progress) {
-        try {
-            if (progress > 0) {
-                return;
-            }
-            Task currentTask = taskRepository.findById(taskId).orElse(null);
-            if (currentTask == null) {
-                return;
-            }
-            int stageProgress = mapStageToProgress(stage);
-            if (stageProgress > safeProgress(currentTask)) {
-                currentTask.setProgress(stageProgress);
-                taskRepository.save(currentTask);
-            }
-        } catch (Exception e) {
-            logger.warn("更新阶段进度失败: taskId={}, stage={}", taskId, stage);
         }
     }
 
@@ -568,33 +542,16 @@ public class TaskProcessService {
         return trimmed.length() > 200 ? trimmed.substring(0, 200) + "…" : trimmed;
     }
 
-    private int mapStageToProgress(String stage) {
-        if (stage == null) {
+    /**
+     * 执行中的进度 = 已处理张数 / 总张数，与界面上“已处理 X/Y 张”一致。
+     * 不再按推理阶段给保底值（原先一进入推理就显示 12%，与 0 张已处理对不上）。
+     * 执行中最高 99%，收尾（写结果、生成报告）完成后才到 100%。
+     */
+    static int mapProcessedFilesToProgress(int processedFiles, int totalFiles) {
+        if (totalFiles <= 0 || processedFiles <= 0) {
             return 0;
         }
-        switch (stage) {
-            case "accepted":
-                return 2;
-            case "initializing":
-                return 8;
-            case "running":
-                return RUNNING_PROGRESS_BASELINE;
-            default:
-                return 0;
-        }
-    }
-
-    private int mapProcessedFilesToProgress(int processedFiles, int totalFiles) {
-        if (totalFiles <= 0) {
-            return 0;
-        }
-        if (processedFiles <= 0) {
-            return RUNNING_PROGRESS_BASELINE;
-        }
-        double ratio = processedFiles / (double) totalFiles;
-        int percent = RUNNING_PROGRESS_BASELINE
-            + (int) Math.floor(ratio * (99 - RUNNING_PROGRESS_BASELINE));
-        return Math.min(99, Math.max(RUNNING_PROGRESS_BASELINE, percent));
+        return Math.min(99, processedFiles * 100 / totalFiles);
     }
     
     /**

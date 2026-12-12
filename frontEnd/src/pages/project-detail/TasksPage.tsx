@@ -168,7 +168,10 @@ const TasksPage: React.FC<TasksPageProps> = ({
             format={(percent) => `${percent}%`}
           />
           <Text type="secondary" style={{ fontSize: 12 }}>
-            已完成 {record.SuccessFiles ?? 0}/{record.FileCount} 张
+            {/* 执行中百分比按推理实时处理张数计算，文字用同一口径；停下后显示实际落库的完成张数 */}
+            {record.Status === TaskStatus.PROCESSING || record.Status === TaskStatus.PENDING
+              ? `已处理 ${record.ProcessedFiles ?? 0}/${record.FileCount} 张`
+              : `已完成 ${record.SuccessFiles ?? 0}/${record.FileCount} 张`}
             {record.FailedFiles > 0 ? `，失败 ${record.FailedFiles} 张` : ""}
           </Text>
         </div>

@@ -167,6 +167,49 @@ public class TaskProcessServiceTest {
     }
 
     @Test
+    void processTaskAsync_ProgressShouldMatchProcessedFilesWhileRunning() {
+        // 现场问题：0/13 张已处理时进度显示 12%（推理阶段保底值），与张数对不上
+        String taskId = "task-progress";
+        List<TaskFile> taskFiles = files(taskId, 13);
+        Task task = givenTask(taskId, taskFiles);
+        ReflectionTestUtils.setField(taskProcessService, "batchSize", 5);
+
+        List<String> observed = new ArrayList<>();
+        when(aiServiceClient.runBatchInference(anyList(), anyString(), any(), any(), any())).thenAnswer(inv -> {
+            java.util.function.Consumer<Integer> progress = inv.getArgument(2);
+            List<String> paths = pathsOf(inv);
+            observed.add(task.getProcessedFiles() + "->" + task.getProgress());
+            for (int i = 1; i <= paths.size(); i++) {
+                progress.accept(i);
+                observed.add(task.getProcessedFiles() + "->" + task.getProgress());
+            }
+            return allOk(paths);
+        });
+
+        taskProcessService.processTaskAsync(taskId);
+
+        assertEquals("0->0", observed.get(0), "未处理任何底片时进度为 0%");
+        for (String o : observed) {
+            String[] p = o.split("->");
+            int processed = Integer.parseInt(p[0]);
+            assertEquals(Math.min(99, processed * 100 / 13), Integer.parseInt(p[1]), "执行中进度 = 已处理/总数: " + o);
+        }
+        assertTrue(observed.contains("5->38"), "第 1 批完成后 5/13 = 38%");
+        assertTrue(observed.contains("13->99"), "推理全部完成但未收尾时停在 99%");
+        assertEquals(100, task.getProgress());
+        assertEquals(Task.Status.COMPLETED, task.getStatus());
+    }
+
+    @Test
+    void mapProcessedFilesToProgress_ShouldBeProportional() {
+        assertEquals(0, TaskProcessService.mapProcessedFilesToProgress(0, 13));
+        assertEquals(7, TaskProcessService.mapProcessedFilesToProgress(1, 13));
+        assertEquals(76, TaskProcessService.mapProcessedFilesToProgress(10, 13));
+        assertEquals(99, TaskProcessService.mapProcessedFilesToProgress(13, 13));
+        assertEquals(0, TaskProcessService.mapProcessedFilesToProgress(5, 0));
+    }
+
+    @Test
     void processTaskAsync_FailureInOnlyBatch_ShouldResetProgressToZeroCompleted() {
         // 现场复现：13 张一批，推理服务进度报到 4 张后重启，进度条曾停在 38% 而实际已完成 0 张
         String taskId = "task-single-batch";
