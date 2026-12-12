@@ -1,4 +1,9 @@
 import type { DefectRecord } from "../../../utils/data";
+import {
+  calculateStandardDefectSize,
+  isAutoCalculatedSize,
+  isLegacyAreaSize,
+} from "./defectStandardSizing";
 
 export interface ParsedWeldLocationShape {
   x1: number;
@@ -161,7 +166,14 @@ export function hydrateDefectRecords({
 
   defectRecords.forEach((defectRecord) => {
     const geometry = parseGeometry(defectRecord.Geometry);
-    const size = calculateDisplaySize(geometry, pixelRatio, hasPixelCalibration, defectRecord.Size);
+    const defectLabel = defectRecord.DefectName || "未知";
+    const size = calculateDisplaySize(
+      geometry,
+      defectLabel,
+      pixelRatio,
+      hasPixelCalibration,
+      defectRecord.Size
+    );
     const parsedPosition = parseStoredPosition(defectRecord.Position || "");
     let linearPosition = parsedPosition.linear;
     let clockPosition = parsedPosition.clock;
@@ -245,55 +257,30 @@ function parseGeometry(geometry?: string): ParsedGeometry {
 
 function calculateDisplaySize(
   geometry: ParsedGeometry,
+  label: string,
   pixelRatio: number,
   hasPixelCalibration: boolean,
   storedSize?: string
 ): string {
-  if (storedSize) return storedSize;
-  if (!geometry) return "";
-
-  try {
-    if (geometry.type === "rect" && geometry.w && geometry.h) {
-      const areaPx = geometry.w * geometry.h;
-      return formatArea(areaPx, pixelRatio, hasPixelCalibration);
+  const calibrated = hasPixelCalibration && pixelRatio > 0;
+  if (storedSize && !isLegacyAreaSize(storedSize)) {
+    if (calibrated && isAutoCalculatedSize(storedSize)) {
+      const recalculated = calculateStandardDefectSize({
+        geometry,
+        label,
+        pixelRatio,
+        hasPixelCalibration: true,
+      });
+      return recalculated || storedSize;
     }
-
-    if (geometry.type === "circle" && geometry.r) {
-      const areaPx = Math.PI * geometry.r * geometry.r;
-      return formatArea(areaPx, pixelRatio, hasPixelCalibration);
-    }
-
-    if (
-      geometry.type === "polygon" &&
-      Array.isArray(geometry.points) &&
-      geometry.points.length >= 3
-    ) {
-      let areaPx = 0;
-      for (let index = 0; index < geometry.points.length; index += 1) {
-        const current = geometry.points[index];
-        const next = geometry.points[(index + 1) % geometry.points.length];
-        areaPx += current.x * next.y - next.x * current.y;
-      }
-
-      return formatArea(Math.abs(areaPx) / 2, pixelRatio, hasPixelCalibration);
-    }
-  } catch {
-    return "";
+    return storedSize;
   }
-
-  return "";
-}
-
-function formatArea(
-  areaPx: number,
-  pixelRatio: number,
-  hasPixelCalibration: boolean
-): string {
-  if (hasPixelCalibration) {
-    return `${(areaPx * pixelRatio * pixelRatio).toFixed(2)}mm²`;
-  }
-
-  return `${areaPx.toFixed(2)}px²`;
+  return calculateStandardDefectSize({
+    geometry,
+    label,
+    pixelRatio,
+    hasPixelCalibration: calibrated,
+  });
 }
 
 function recalculateLinearPosition(

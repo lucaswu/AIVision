@@ -70,6 +70,7 @@ import {
   ScanOutlined,
   EyeOutlined,
   EyeInvisibleOutlined,
+  ExclamationCircleOutlined,
 } from "@ant-design/icons";
 import { useRequest, useDebounceFn } from "ahooks";
 import { reportAPI, defectTypeAPI, getUserId, defectRecordAPI, weldJointAPI, ocrAPI, snrAPI, doubleWireAPI, type OcrRecognizeResult, type RegionSnrResult, type DoubleWireResult } from "../../../utils/api";
@@ -89,6 +90,12 @@ import {
   parseDefectOrigin,
   parseWeldLocationShapes,
 } from "./imageEditorDefectHydration";
+import {
+  calculateStandardDefectSize,
+  isAutoCalculatedSize,
+  isLegacyAreaSize,
+  type StandardSizingGeometry,
+} from "./defectStandardSizing";
 import {
   buildInitialFilmInfo,
   buildInitialImageTransform,
@@ -953,6 +960,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   // 测量距离前的尺寸定标确认弹窗
   const [calibratePromptModalVisible, setCalibratePromptModalVisible] = useState(false);
   const [recalibratePromptModalVisible, setRecalibratePromptModalVisible] = useState(false);
+  const [saveCalibratePromptVisible, setSaveCalibratePromptVisible] = useState(false);
   const [measureAfterCalibrate, setMeasureAfterCalibrate] = useState(false);
 
   // --- 缺陷绘制相关状态 ---
@@ -1064,9 +1072,6 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   const [isDrawingDoubleWireResolutionLine, setIsDrawingDoubleWireResolutionLine] = useState(false);
   const [isComputingDoubleWireResolution, setIsComputingDoubleWireResolution] = useState(false);
   const [doubleWireVisualization, setDoubleWireVisualization] = useState<DoubleWireVisualizationState | null>(null);
-
-  // --- 新增：每个缺陷项的展开状态 ---
-  const [expandedDefects, setExpandedDefects] = useState<Set<string>>(new Set());
 
   // --- 鼠标悬停的高亮缺陷 Key ---
   const [hoveredDefectKey, setHoveredDefectKey] = useState<string | null>(null);
@@ -1229,6 +1234,37 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     const calibrated = pixelRatio > 0;
     let changed = false;
 
+    const computeNextSize = (
+      currentSize: string | undefined,
+      geometry: StandardSizingGeometry,
+      label: string
+    ): string | undefined => {
+      if (!isAutoCalculatedSize(currentSize)) {
+        return currentSize;
+      }
+      if (calibrated) {
+        return (
+          calculateStandardDefectSize({
+            geometry,
+            label,
+            pixelRatio,
+            hasPixelCalibration: true,
+          }) || currentSize
+        );
+      }
+      if (!currentSize || isLegacyAreaSize(currentSize)) {
+        return (
+          calculateStandardDefectSize({
+            geometry,
+            label,
+            pixelRatio: 0,
+            hasPixelCalibration: false,
+          }) || currentSize
+        );
+      }
+      return currentSize;
+    };
+
     const getClockStr = (centerX: number, centerY: number): string =>
       getViewClockStr(effectiveWeldShapes, centerX, centerY);
 
@@ -1237,9 +1273,13 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
     const newRects = defectRects.map(dr => {
       let updated: SavedRect = { ...dr };
-      if (calibrated && (!dr.size || dr.size.endsWith('px²')) && dr.w && dr.h) {
-        const areaPx = dr.w * dr.h;
-        updated = { ...updated, size: `${(areaPx * pixelRatio * pixelRatio).toFixed(2)}mm²` };
+      const nextSize = computeNextSize(
+        dr.size,
+        { type: 'rect', x: dr.x, y: dr.y, w: dr.w, h: dr.h },
+        dr.label
+      );
+      if (nextSize !== undefined && nextSize !== dr.size) {
+        updated = { ...updated, size: nextSize };
         changed = true;
       }
       if ((dr._positionMode ?? 'auto') === 'auto') {
@@ -1256,9 +1296,13 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
     const newCircles = defectCircles.map(dc => {
       let updated: SavedCircle = { ...dc };
-      if (calibrated && (!dc.size || dc.size.endsWith('px²')) && dc.r) {
-        const areaPx = Math.PI * dc.r * dc.r;
-        updated = { ...updated, size: `${(areaPx * pixelRatio * pixelRatio).toFixed(2)}mm²` };
+      const nextSize = computeNextSize(
+        dc.size,
+        { type: 'circle', x: dc.x, y: dc.y, r: dc.r },
+        dc.label
+      );
+      if (nextSize !== undefined && nextSize !== dc.size) {
+        updated = { ...updated, size: nextSize };
         changed = true;
       }
       if ((dc._positionMode ?? 'auto') === 'auto') {
@@ -1275,16 +1319,13 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
     const newPolys = defectPolygons.map(dp => {
       let updated: SavedPolygon = { ...dp };
-      if (calibrated && (!dp.size || dp.size.endsWith('px²')) && dp.points && dp.points.length >= 3) {
-        let areaPx = 0;
-        const pts = dp.points;
-        for (let i = 0; i < pts.length; i++) {
-          const p1 = pts[i];
-          const p2 = pts[(i + 1) % pts.length];
-          areaPx += (p1.x * p2.y - p2.x * p1.y);
-        }
-        areaPx = Math.abs(areaPx) / 2;
-        updated = { ...updated, size: `${(areaPx * pixelRatio * pixelRatio).toFixed(2)}mm²` };
+      const nextSize = computeNextSize(
+        dp.size,
+        { type: 'polygon', points: dp.points },
+        dp.label
+      );
+      if (nextSize !== undefined && nextSize !== dp.size) {
+        updated = { ...updated, size: nextSize };
         changed = true;
       }
       if (dp.points && dp.points.length >= 1 && (dp._positionMode ?? 'auto') === 'auto') {
@@ -2744,6 +2785,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   const startCalibration = () => {
     setCalibratePromptModalVisible(false);
     setRecalibratePromptModalVisible(false);
+    setSaveCalibratePromptVisible(false);
     setCalibrateModalVisible(false);
     setActualLength(null);
     setMeasuredPixelDistance(0);
@@ -2964,17 +3006,13 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
       const trueW = rx2 - rx1;
       const trueH = ry2 - ry1;
-      
-      const hasScale = hasPixelCalibration;
-      let sizeStr = '';
-      if (hasScale) {
-        // px面积 * (mm/px)^2 = 真实面积 (mm^2)
-        const areaMm2 = (trueW * trueH * pixelRatio * pixelRatio).toFixed(2);
-        sizeStr = `${areaMm2}mm²`;
-      } else {
-        const areaPx = trueW * trueH;
-        sizeStr = `${areaPx.toFixed(2)}px²`;
-      }
+
+      const sizeStr = calculateStandardDefectSize({
+        geometry: { type: 'rect', x: rx1, y: ry1, w: trueW, h: trueH },
+        label,
+        pixelRatio,
+        hasPixelCalibration,
+      });
 
       // 自动计算位置（基于0点的X轴距离，显示坐标系）
       const posStr = getViewLinearPosition(rx1, ry1, rx2, ry2, effectiveOrigin, effectiveOriginLabel);
@@ -3002,25 +3040,12 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         return { x: rawX, y: rawY };
       });
 
-      let sizeStr = '';
-      if (newPoints.length >= 3) {
-        // 多边形面积计算（鞋带公式）
-        let areaPx = 0;
-        for (let i = 0; i < newPoints.length; i++) {
-          const p1 = newPoints[i];
-          const p2 = newPoints[(i + 1) % newPoints.length];
-          areaPx += (p1.x * p2.y - p2.x * p1.y);
-        }
-        areaPx = Math.abs(areaPx) / 2;
-        
-        const hasScale = hasPixelCalibration;
-        if (hasScale) {
-          const areaMm2 = (areaPx * pixelRatio * pixelRatio).toFixed(2);
-          sizeStr = `${areaMm2}mm²`;
-        } else {
-          sizeStr = `${areaPx.toFixed(2)}px²`;
-        }
-      }
+      const sizeStr = calculateStandardDefectSize({
+        geometry: { type: 'polygon', points: newPoints },
+        label,
+        pixelRatio,
+        hasPixelCalibration,
+      });
 
       // 自动计算位置（多边形：取变换后点的 X 极值）
       const polyXs = newPoints.map((p: { x: number; y: number }) => p.x);
@@ -3051,18 +3076,13 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         ({ x: cx, y: cy } = forwardTransformPoint(cx, cy, trueImageW, trueImageH, corrRotation, corrFlipH));
       }
       const trueR = pendingShape.r * widthRatio;
-      
-      let sizeStr = '';
-      const areaPx = Math.PI * trueR * trueR;
-      const hasScale = hasPixelCalibration;
-      
-      if (hasScale) {
-        // 圆形真实面积 (mm^2)
-        const areaMm2 = (areaPx * pixelRatio * pixelRatio).toFixed(2);
-        sizeStr = `${areaMm2}mm²`;
-      } else {
-        sizeStr = `${areaPx.toFixed(2)}px²`;
-      }
+
+      const sizeStr = calculateStandardDefectSize({
+        geometry: { type: 'circle', x: cx, y: cy, r: trueR },
+        label,
+        pixelRatio,
+        hasPixelCalibration,
+      });
 
       // 自动计算位置（圆形：左边 = cx - r，右边 = cx + r）
       const circlePosStr = getViewLinearPosition(
@@ -3260,6 +3280,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       setPosition(initialImageTransform.position);
       setCalibratePromptModalVisible(false);
       setRecalibratePromptModalVisible(false);
+      setSaveCalibratePromptVisible(false);
       setCalibrateModalVisible(false);
       setMeasureAfterCalibrate(false);
       setMeasuredPixelDistance(0);
@@ -3298,7 +3319,6 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       setSelectedLabelCode(null);
       setSelectedLabelWeldJointId(undefined);
       setHoveredDefectKey(null);
-      setExpandedDefects(new Set());
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedFile?.TaskFileId]);
@@ -3392,7 +3412,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
   const [isNegative, setIsNegative] = useState(false);
 
-  const handleSave = async () => {
+  const executeSave = async () => {
     if (!selectedFile) return;
     try {
       const infoValues = await filmInfoForm.validateFields() as FilmInfoFormValues;
@@ -3416,7 +3436,6 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
       const currentIndex = files.findIndex(f => f.TaskFileId === selectedFile.TaskFileId);
       if (currentIndex < files.length - 1) {
-        const nextFile = files[currentIndex + 1];
         console.log("Navigation disabled in internal viewer");
         const nextPageIndex = Math.floor((currentIndex + 1) / pageSize) + 1;
         if (nextPageIndex !== currentPage) {
@@ -3427,6 +3446,15 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       console.error(err);
       message.error("保存失败，请重试");
     }
+  };
+
+  const handleSaveClick = () => {
+    if (!selectedFile) return;
+    if (!hasPixelCalibration) {
+      setSaveCalibratePromptVisible(true);
+      return;
+    }
+    void executeSave();
   };
 
   // --- 自动保存：底片信息（防抖 1 秒）---
@@ -3589,10 +3617,19 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     if (type === 'rect') {
       const newArr = [...defectRects];
       if (field === 'label') {
-        // 如果是修改类型，同时更新颜色
+        // 如果是修改类型，同时更新颜色，并按新类型重算标准尺寸（非人工手填值时）
         const match = DEFECT_TYPES.find(d => d.name === value);
         if (match) {
           newArr[index].color = match.color;
+        }
+        if (isAutoCalculatedSize(newArr[index].size)) {
+          const item = newArr[index];
+          newArr[index].size = calculateStandardDefectSize({
+            geometry: { type: 'rect', x: item.x, y: item.y, w: item.w, h: item.h },
+            label: String(value || ''),
+            pixelRatio,
+            hasPixelCalibration,
+          });
         }
       }
       (newArr[index] as any)[field] = value;
@@ -3609,6 +3646,14 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       if (field === 'label') {
         const match = DEFECT_TYPES.find(d => d.name === value);
         if (match) newArr[index].color = match.color;
+        if (isAutoCalculatedSize(newArr[index].size)) {
+          newArr[index].size = calculateStandardDefectSize({
+            geometry: { type: 'polygon', points: newArr[index].points },
+            label: String(value || ''),
+            pixelRatio,
+            hasPixelCalibration,
+          });
+        }
       }
       (newArr[index] as any)[field] = value;
       if (field === 'position') {
@@ -3624,6 +3669,15 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       if (field === 'label') {
         const match = DEFECT_TYPES.find(d => d.name === value);
         if (match) newArr[index].color = match.color;
+        if (isAutoCalculatedSize(newArr[index].size)) {
+          const item = newArr[index];
+          newArr[index].size = calculateStandardDefectSize({
+            geometry: { type: 'circle', x: item.x, y: item.y, r: item.r },
+            label: String(value || ''),
+            pixelRatio,
+            hasPixelCalibration,
+          });
+        }
       }
       (newArr[index] as any)[field] = value;
       if (field === 'position') {
@@ -3932,24 +3986,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     onProjectSidebarCollapseChange?.(nextCollapsed);
   };
 
-  // 切换单个缺陷项的展开/收起状态
-  const toggleDefectExpand = (key: string) => {
-    setExpandedDefects(prev => {
-      const newSet = new Set(prev);
-      if (newSet.has(key)) {
-        newSet.delete(key);
-      } else {
-        newSet.add(key);
-      }
-      return newSet;
-    });
-  };
-
-  // 生成缺陷编辑卡片（支持展开/收起）
+  // 生成缺陷编辑卡片（始终展开显示）
   const renderDefectCard = (item: DefectBase, index: number, type: 'rect' | 'polygon' | 'circle', globalIndex: number) => {
     const defectKey = `${type}-${index}`;
-    const isExpanded = expandedDefects.has(defectKey);
-    const assignedWeldNo = weldJoints.find(joint => joint.id === item.weldJointId)?.weldNo;
 
     return (
       <div
@@ -3962,50 +4001,28 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           borderLeft: `5px solid ${item.color || '#f0f0f0'}`,
           borderRadius: '4px',
           marginBottom: 0,
-          padding: isExpanded ? '12px' : '8px 12px',
+          padding: '12px',
           transition: 'all 0.2s',
           boxShadow: hoveredDefectKey === defectKey ? '0 4px 12px rgba(0,0,0,0.15)' : 'none',
           transform: hoveredDefectKey === defectKey ? 'translateY(-2px)' : 'none'
         }}>
-        {/* 头部：展开/收起 + 序号 + 缺陷类型 + 删除 */}
+        {/* 头部：序号 + 缺陷类型 + 删除 */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {/* 展开/收起按钮 - 放在最左侧 */}
-          <Button
-            type="text"
-            size="small"
-            icon={isExpanded ? <UpOutlined /> : <DownOutlined />}
-            onClick={() => toggleDefectExpand(defectKey)}
-            style={{ color: '#8c8c8c', padding: 0, width: 20 }}
-          />
-
           <span style={{ fontWeight: 'bold', color: '#8c8c8c', width: 20 }}>{globalIndex + 1}</span>
 
-          {isExpanded ? (
-            // 展开时显示下拉选择
-            <Select
-              size="small"
-              value={item.label}
-              style={{ flex: 1 }}
-              getPopupContainer={getEditorPopupContainer}
-              onChange={(val) => updateDefectInfo(type, index, 'label', val)}
-            >
-              {DEFECT_TYPES.map(dt => (
-                <Option key={dt.code} value={dt.name}>
-                  <span style={{ color: dt.color, marginRight: 4 }}>●</span>{dt.name}
-                </Option>
-              ))}
-            </Select>
-          ) : (
-            // 收起时只显示类型标签
-            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 2 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ color: item.color, fontSize: 14 }}>●</span>
-                <span style={{ color: '#262626', fontSize: 13, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.label}</span>
-              </div>
-              {item.position && <span style={{ color: '#8c8c8c', fontSize: 12, paddingLeft: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>({item.position})</span>}
-              {assignedWeldNo && <span style={{ color: '#1890ff', fontSize: 12, paddingLeft: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>焊口: {assignedWeldNo}</span>}
-            </div>
-          )}
+          <Select
+            size="small"
+            value={item.label}
+            style={{ flex: 1 }}
+            getPopupContainer={getEditorPopupContainer}
+            onChange={(val) => updateDefectInfo(type, index, 'label', val)}
+          >
+            {DEFECT_TYPES.map(dt => (
+              <Option key={dt.code} value={dt.name}>
+                <span style={{ color: dt.color, marginRight: 4 }}>●</span>{dt.name}
+              </Option>
+            ))}
+          </Select>
 
           {/* 删除按钮 */}
           <Popconfirm title="确定删除此缺陷?" onConfirm={() => deleteDefect(type, index)}>
@@ -4013,9 +4030,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           </Popconfirm>
         </div>
 
-        {/* 展开时显示详细信息 */}
-        {isExpanded && (
-          <div style={{ marginTop: 12 }}>
+        {/* 详细信息 */}
+        <div style={{ marginTop: 12 }}>
             {/* 位置 */}
             <div style={{ marginBottom: 8 }}>
               <Input
@@ -4126,8 +4142,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 <span style={{ fontSize: 12, color: '#595959', whiteSpace: 'nowrap' }}>缺陷区域</span>
               </div>
             </div>
-          </div>
-        )}
+        </div>
       </div>
     );
   };
@@ -6092,7 +6107,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   type="primary"
                   size="small"
                   icon={<SaveOutlined />}
-                  onClick={handleSave}
+                  onClick={handleSaveClick}
                   style={{ background: '#1890ff' }}
                 >
                   保存并确认
@@ -6144,6 +6159,54 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
             getContainer={() => editorContainerRef.current || document.body}
           />
         )}
+
+        {/* 保存前未尺寸定标提示弹窗 */}
+        <Modal
+          title={(
+            <Space size={8}>
+              <ExclamationCircleOutlined style={{ color: '#faad14' }} />
+              <span>未进行尺寸定标</span>
+            </Space>
+          )}
+          open={saveCalibratePromptVisible}
+          onCancel={() => setSaveCalibratePromptVisible(false)}
+          footer={null}
+          width={420}
+          centered
+          maskClosable={false}
+          getContainer={() => editorContainerRef.current || document.body}
+        >
+          <div style={{ marginBottom: 24, lineHeight: 1.6 }}>
+            <Text>
+              {(defectRects.length + defectPolygons.length + defectCircles.length) > 0
+                ? '当前底片尚未进行手动尺寸定标，缺陷尺寸与位置无法换算为实际长度（mm）或圆形缺陷点数（仍为像素 px）。建议先完成尺寸定标后再保存确认。'
+                : '当前底片尚未进行手动尺寸定标，是否先进行尺寸定标后再保存确认？'}
+            </Text>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button onClick={() => setSaveCalibratePromptVisible(false)}>
+              取消
+            </Button>
+            <Button
+              onClick={() => {
+                setSaveCalibratePromptVisible(false);
+                void executeSave();
+              }}
+            >
+              仍要保存
+            </Button>
+            <Button
+              type="primary"
+              icon={<ColumnWidthOutlined />}
+              onClick={() => {
+                setSaveCalibratePromptVisible(false);
+                startCalibration();
+              }}
+            >
+              去尺寸定标
+            </Button>
+          </div>
+        </Modal>
 
         {/* 测量距离前的尺寸定标确认弹窗 */}
         <Modal

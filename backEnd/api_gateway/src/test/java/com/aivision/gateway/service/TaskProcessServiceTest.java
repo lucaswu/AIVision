@@ -1,7 +1,12 @@
 package com.aivision.gateway.service;
 
+import com.aivision.gateway.model.DefectRecord;
+import com.aivision.gateway.model.DefectType;
 import com.aivision.gateway.model.Task;
 import com.aivision.gateway.model.TaskFile;
+import com.aivision.gateway.repository.DefectRecordRepository;
+import com.aivision.gateway.repository.DefectTypeRepository;
+import com.aivision.gateway.repository.FileRepository;
 import com.aivision.gateway.repository.TaskFileRepository;
 import com.aivision.gateway.repository.TaskRepository;
 import com.aivision.gateway.service.storage.StorageStrategy;
@@ -52,6 +57,15 @@ public class TaskProcessServiceTest {
 
     @Mock
     private ReportService reportService;
+
+    @Mock
+    private DefectRecordRepository defectRecordRepository;
+
+    @Mock
+    private DefectTypeRepository defectTypeRepository;
+
+    @Mock
+    private FileRepository fileRepository;
 
     @InjectMocks
     private TaskProcessService taskProcessService;
@@ -426,5 +440,61 @@ public class TaskProcessServiceTest {
         taskFile.setMinioFilePath(path);
         taskFile.setStatus(TaskFile.Status.PENDING);
         return taskFile;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void processTaskAsync_ShouldSaveReviewedDefectNameAndStandardSize() throws Exception {
+        String taskId = "task-standard-size";
+        TaskFile taskFile = createTaskFile(taskId, "tf-1", "/project/user/a.dcm");
+        givenTask(taskId, List.of(taskFile));
+
+        when(defectTypeRepository.findByNameContaining("圆形缺陷"))
+            .thenReturn(Optional.of(new DefectType("round_defect", "圆形缺陷(E)", "#722ed1", 5)));
+        when(defectTypeRepository.findByNameContaining("条形缺陷"))
+            .thenReturn(Optional.of(new DefectType("linear_defect", "条形缺陷(D)", "#faad14", 4)));
+        when(defectTypeRepository.findByNameContaining("裂纹"))
+            .thenReturn(Optional.of(new DefectType("crack", "裂纹(A)", "#ff4d4f", 1)));
+
+        String transformedVisionResult = "{"
+            + "\"metadata\":{},"
+            + "\"results\":["
+            // 未传 size 时应触发长宽比复核：100x20 圆形 -> 条形缺陷, 100.00px
+            + "{\"strName\":\"圆形缺陷\",\"vvContour\":[[0,0],[100,0],[100,20],[0,20]]},"
+            // 未传 size 时应触发长宽比复核：40x20 夹渣 -> 圆形缺陷, 未定标不换算点数，输出 40.00px
+            + "{\"strName\":\"夹渣\",\"vvContour\":[[0,0],[40,0],[40,20],[0,20]]},"
+            // 裂纹按对角线 sqrt(30^2+40^2)=50.00px
+            + "{\"strName\":\"裂纹\",\"vvContour\":[[0,0],[30,0],[30,40],[0,40]]},"
+            // 已有 Python 预计算 size 时直接透传
+            + "{\"strName\":\"圆形缺陷\",\"size\":\"60.00px\",\"vvContour\":[[0,0],[60,0],[60,60],[0,60]]}"
+            + "]}";
+
+        when(aiServiceClient.runBatchInference(anyList(), anyString(), any(), any(), any())).thenAnswer(inv -> {
+            AiServiceClient.BatchInferenceResult r = new AiServiceClient.BatchInferenceResult();
+            r.getResults().put("/project/user/a.dcm", transformedVisionResult);
+            return r;
+        });
+
+        List<DefectRecord> savedRecords = new ArrayList<>();
+        when(defectRecordRepository.saveAll(anyList())).thenAnswer(inv -> {
+            List<DefectRecord> arg = (List<DefectRecord>) inv.getArgument(0);
+            savedRecords.addAll(arg);
+            return arg;
+        });
+
+        taskProcessService.processTaskAsync(taskId);
+
+        assertEquals(4, savedRecords.size());
+        assertEquals("条形缺陷(D)", savedRecords.get(0).getDefectName());
+        assertEquals("100.00px", savedRecords.get(0).getSize());
+
+        assertEquals("圆形缺陷(E)", savedRecords.get(1).getDefectName());
+        assertEquals("40.00px", savedRecords.get(1).getSize());
+
+        assertEquals("裂纹(A)", savedRecords.get(2).getDefectName());
+        assertEquals("50.00px", savedRecords.get(2).getSize());
+
+        assertEquals("圆形缺陷(E)", savedRecords.get(3).getDefectName());
+        assertEquals("60.00px", savedRecords.get(3).getSize());
     }
 }

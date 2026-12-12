@@ -141,7 +141,7 @@ describe("imageEditorDefectHydration", () => {
       color: "#ff4d4f",
       position: "+->-20.00~-5.00mm 10'-11'",
       _positionMode: "auto",
-      size: "300.00mm²",
+      size: "25.00mm",
       quality: "II",
       remark: "rect",
       weldJointId: "weld-joint-1",
@@ -158,7 +158,7 @@ describe("imageEditorDefectHydration", () => {
       color: "#f5222d",
       position: "人工位置",
       _positionMode: "manual",
-      size: `${(Math.PI * 10 * 10 * 0.25).toFixed(2)}mm²`,
+      size: "25点",
     });
 
     expect(result.polygons[0]).toMatchObject({
@@ -166,7 +166,64 @@ describe("imageEditorDefectHydration", () => {
       color: "#eb2f96",
       position: "+->25.00~35.00mm 5'-6'",
       _positionMode: "auto",
-      size: "100.00mm²",
+      size: `${(Math.hypot(20, 20) * 0.5).toFixed(2)}mm`,
     });
+  });
+
+  it("shows pixel length for uncalibrated defects (including round) and preserves saved calibrated sizes", () => {
+    const result = hydrateDefectRecords({
+      defectRecords: [
+        {
+          DefectRecordId: "rect-px",
+          TaskFileId: "task-file-1",
+          DefectName: "条形缺陷(D)",
+          Position: "",
+          Size: "100.00px²",
+          Grade: "",
+          Remark: "",
+          Geometry: JSON.stringify({ type: "rect", x: 0, y: 0, w: 120, h: 15 }),
+        },
+        {
+          DefectRecordId: "rect-saved-mm",
+          TaskFileId: "task-file-1",
+          DefectName: "条形缺陷(D)",
+          Position: "",
+          Size: "6.40mm",
+          Grade: "",
+          Remark: "",
+          Geometry: JSON.stringify({ type: "rect", x: 0, y: 0, w: 120, h: 15 }),
+        },
+        {
+          DefectRecordId: "circle-uncalibrated",
+          TaskFileId: "task-file-1",
+          DefectName: "圆形缺陷(E)",
+          Position: "",
+          Size: "",
+          Grade: "",
+          Remark: "",
+          Geometry: JSON.stringify({ type: "circle", x: 10, y: 10, r: 20 }),
+        },
+        {
+          DefectRecordId: "circle-saved-points",
+          TaskFileId: "task-file-1",
+          DefectName: "圆形缺陷(E)",
+          Position: "",
+          Size: "2点",
+          Grade: "",
+          Remark: "",
+          Geometry: JSON.stringify({ type: "circle", x: 30, y: 30, r: 20 }),
+        },
+      ],
+      weldShapes: [],
+      originPoint: null,
+      pixelRatio: 0,
+      hasPixelCalibration: false,
+      defectTypes: [],
+    });
+
+    expect(result.rects[0].size).toBe("120.00px");
+    expect(result.rects[1].size).toBe("6.40mm");
+    expect(result.circles[0].size).toBe("40.00px");
+    expect(result.circles[1].size).toBe("2点");
   });
 });

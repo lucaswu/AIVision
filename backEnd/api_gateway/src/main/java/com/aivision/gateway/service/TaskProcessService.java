@@ -577,32 +577,38 @@ public class TaskProcessService {
      */
     private void saveDefectRecordsFromVisionResult(String taskFileId, String visionResultJson) throws Exception {
         JsonNode rootNode = objectMapper.readTree(visionResultJson);
-        
+
         // 首先删除该 taskFileId 的所有旧记录（支持重新执行任务）
         defectRecordRepository.deleteByTaskFileId(taskFileId);
-        
+
         List<DefectRecord> defectRecords = new ArrayList<>();
-        
+
         // 解析 rois 数组
         JsonNode roisNode = rootNode.path("rois");
         if (roisNode.isArray()) {
             for (JsonNode roiNode : roisNode) {
-                // 每个 ROI 包含 detections 数组
-                JsonNode detectionsNode = roiNode.path("detections");
+                // 兼容 detections (det模式) 与 defects (seg模式)
+                JsonNode detectionsNode = roiNode.has("detections") ? roiNode.path("detections") : roiNode.path("defects");
                 if (detectionsNode.isArray()) {
                     for (JsonNode detection : detectionsNode) {
-                        // 提取 class_name 和 bbox
                         String className = detection.path("class_name").asText(null);
                         JsonNode bboxNode = detection.path("bbox");
-                        
+
                         if (className != null && bboxNode.isArray() && bboxNode.size() >= 4) {
-                            // 模糊匹配缺陷类型名称
-                            String matchedDefectName = matchDefectTypeName(className);
-                            
-                            // 转换 bbox 为前端支持的 rect 格式
+                            double[] bounds = extractBboxBounds(bboxNode);
+                            String precomputedSize = textOrNull(detection.path("size"));
+                            String reviewedName = (precomputedSize != null)
+                                ? className
+                                : reclassifyRoundOrStripIfNeeded(className, bounds[2], bounds[3]);
+                            String matchedDefectName = matchDefectTypeName(reviewedName);
                             String geometryJson = convertBboxToGeometry(bboxNode);
-                            
+
                             if (geometryJson != null) {
+                                JsonNode polygonNode = detection.path("polygon");
+                                String computedSize = (precomputedSize != null)
+                                    ? precomputedSize
+                                    : computeStandardSizeFromBboxOrPolygon(reviewedName, bounds[2], bounds[3], polygonNode);
+
                                 DefectRecord record = new DefectRecord();
                                 record.setDefectRecordId(UUID.randomUUID().toString());
                                 record.setTaskFileId(taskFileId);
@@ -610,12 +616,11 @@ public class TaskProcessService {
                                 record.setGeometry(geometryJson);
                                 record.setCreatedAt(LocalDateTime.now());
                                 record.setUpdatedAt(LocalDateTime.now());
-                                // 其他字段暂时置空
                                 record.setPosition(null);
-                                record.setSize(null);
+                                record.setSize(computedSize);
                                 record.setGrade(null);
                                 record.setRemark(null);
-                                
+
                                 defectRecords.add(record);
                             }
                         }
@@ -623,59 +628,206 @@ public class TaskProcessService {
                 }
             }
         }
-        
+
         // 如果上面的格式解析失败，尝试解析 AIVision 转换后的格式 (results -> strName, vvContour)
         if (defectRecords.isEmpty()) {
             defectRecords = parseInferenceResultFormat(taskFileId, visionResultJson);
         }
-        
+
         if (!defectRecords.isEmpty()) {
             defectRecordRepository.saveAll(defectRecords);
             logger.info("保存缺陷记录: taskFileId={}, count={}", taskFileId, defectRecords.size());
         }
     }
-    
+
     /**
-     * 解析推理服务返回的原始格式 (mode, rois, detections)
+     * 解析推理服务返回的原始格式 (mode, rois, detections) 或 AIVision 转换格式 (results)
      */
     private List<DefectRecord> parseInferenceResultFormat(String taskFileId, String visionResultJson) throws Exception {
         List<DefectRecord> records = new ArrayList<>();
-        
-        // 尝试从原始推理结果格式解析
-        // 这个格式可能是嵌套在 AiServiceClient.transformToAIVisionFormat 转换后的结果中
+
         JsonNode rootNode = objectMapper.readTree(visionResultJson);
-        
+
         // 检查 metadata 和 results 结构 (AIVision 前端格式)
         JsonNode resultsArray = rootNode.path("results");
         if (resultsArray.isArray()) {
             for (JsonNode defectItem : resultsArray) {
                 String strName = defectItem.path("strName").asText(null);
                 JsonNode vvContour = defectItem.path("vvContour");
-                
+
                 if (strName != null && vvContour.isArray() && vvContour.size() > 0) {
+                    double[] bounds = extractContourBounds(vvContour);
+                    String precomputedSize = textOrNull(defectItem.path("size"));
+                    String reviewedName = (precomputedSize != null)
+                        ? strName
+                        : reclassifyRoundOrStripIfNeeded(strName, bounds[2], bounds[3]);
+                    String matchedDefectName = matchDefectTypeName(reviewedName);
+                    String geometryJson = convertContourToGeometry(vvContour);
+                    String computedSize = (precomputedSize != null)
+                        ? precomputedSize
+                        : computeStandardSizeFromBboxOrPolygon(reviewedName, bounds[2], bounds[3], vvContour);
+
                     DefectRecord record = new DefectRecord();
                     record.setDefectRecordId(UUID.randomUUID().toString());
                     record.setTaskFileId(taskFileId);
-                    
-                    // 模糊匹配缺陷类型名称
-                    String matchedDefectName = matchDefectTypeName(strName);
                     record.setDefectName(matchedDefectName);
-                    
-                    // 将 vvContour 转换为 bbox 格式的 geometry
-                    // vvContour 是 [[x1,y1], [x2,y1], [x2,y2], [x1,y2]] 格式
-                    // 转换为 [x1, y1, x2, y2] 格式
-                    String geometryJson = convertContourToGeometry(vvContour);
                     record.setGeometry(geometryJson);
-                    
+                    record.setSize(computedSize);
                     record.setCreatedAt(LocalDateTime.now());
                     record.setUpdatedAt(LocalDateTime.now());
-                    
+
                     records.add(record);
                 }
             }
         }
-        
+
         return records;
+    }
+
+    private static String textOrNull(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        String text = node.asText("").trim();
+        return text.isEmpty() ? null : text;
+    }
+
+    private static double[] extractBboxBounds(JsonNode bboxNode) {
+        double x1 = bboxNode.get(0).asDouble();
+        double y1 = bboxNode.get(1).asDouble();
+        double x2 = bboxNode.get(2).asDouble();
+        double y2 = bboxNode.get(3).asDouble();
+        double minX = Math.min(x1, x2);
+        double minY = Math.min(y1, y2);
+        return new double[]{minX, minY, Math.abs(x2 - x1), Math.abs(y2 - y1)};
+    }
+
+    private static double[] extractContourBounds(JsonNode vvContour) {
+        double minX = Double.MAX_VALUE;
+        double minY = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE;
+        double maxY = -Double.MAX_VALUE;
+        for (JsonNode point : vvContour) {
+            if (point.isArray() && point.size() >= 2) {
+                double x = point.get(0).asDouble();
+                double y = point.get(1).asDouble();
+                minX = Math.min(minX, x);
+                minY = Math.min(minY, y);
+                maxX = Math.max(maxX, x);
+                maxY = Math.max(maxY, y);
+            }
+        }
+        if (minX == Double.MAX_VALUE) {
+            return new double[]{0, 0, 0, 0};
+        }
+        return new double[]{minX, minY, Math.max(0.0, maxX - minX), Math.max(0.0, maxY - minY)};
+    }
+
+    private static boolean isRoundAlias(String name) {
+        if (name == null) return false;
+        String lower = name.trim().toLowerCase(Locale.ROOT);
+        return lower.contains("圆形缺陷") || lower.contains("气孔")
+            || "porosity".equals(lower) || "round_defect".equals(lower) || "e_round_defect".equals(lower);
+    }
+
+    private static boolean isStripAlias(String name) {
+        if (name == null) return false;
+        String lower = name.trim().toLowerCase(Locale.ROOT);
+        return lower.contains("条形缺陷") || lower.contains("夹渣")
+            || "inclusion".equals(lower) || "slag".equals(lower) || "slag_inclusion".equals(lower)
+            || "linear_defect".equals(lower) || "d_linear_defect".equals(lower);
+    }
+
+    private static boolean isCrackAlias(String name) {
+        if (name == null) return false;
+        String lower = name.trim().toLowerCase(Locale.ROOT);
+        return lower.contains("裂纹") || "crack".equals(lower) || "a_crack".equals(lower);
+    }
+
+    static String reclassifyRoundOrStripIfNeeded(String rawName, double w, double h) {
+        if (!isRoundAlias(rawName) && !isStripAlias(rawName)) {
+            return rawName;
+        }
+        double major = Math.max(w, h);
+        double minor = Math.max(Math.min(w, h), 1.0);
+        return (major / minor) <= 3.0 ? "圆形缺陷" : "条形缺陷";
+    }
+
+    private static boolean isAxisAlignedRectContour(JsonNode polygonNode, double minW, double minH) {
+        if (polygonNode == null || !polygonNode.isArray() || polygonNode.size() != 4) {
+            return false;
+        }
+        double minX = Double.MAX_VALUE;
+        double minY = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE;
+        double maxY = -Double.MAX_VALUE;
+        for (JsonNode p : polygonNode) {
+            if (!p.isArray() || p.size() < 2) {
+                return false;
+            }
+            double x = p.get(0).asDouble();
+            double y = p.get(1).asDouble();
+            minX = Math.min(minX, x);
+            minY = Math.min(minY, y);
+            maxX = Math.max(maxX, x);
+            maxY = Math.max(maxY, y);
+        }
+        for (JsonNode p : polygonNode) {
+            double x = p.get(0).asDouble();
+            double y = p.get(1).asDouble();
+            boolean onX = Math.abs(x - minX) < 1e-6 || Math.abs(x - maxX) < 1e-6;
+            boolean onY = Math.abs(y - minY) < 1e-6 || Math.abs(y - maxY) < 1e-6;
+            if (!onX || !onY) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static double feretDiameterPx(JsonNode polygonNode) {
+        if (polygonNode == null || !polygonNode.isArray() || polygonNode.size() < 3) {
+            return 0.0;
+        }
+        if (isAxisAlignedRectContour(polygonNode, 0, 0)) {
+            return 0.0;
+        }
+        List<double[]> pts = new ArrayList<>();
+        for (JsonNode p : polygonNode) {
+            if (p.isArray() && p.size() >= 2) {
+                pts.add(new double[]{p.get(0).asDouble(), p.get(1).asDouble()});
+            }
+        }
+        int n = pts.size();
+        if (n < 2) {
+            return 0.0;
+        }
+        int step = n > 200 ? (int) Math.ceil(n / 200.0) : 1;
+        double best = 0.0;
+        for (int i = 0; i < n; i += step) {
+            double[] pi = pts.get(i);
+            for (int j = i + step; j < n; j += step) {
+                double[] pj = pts.get(j);
+                double d = Math.hypot(pi[0] - pj[0], pi[1] - pj[1]);
+                if (d > best) {
+                    best = d;
+                }
+            }
+        }
+        return best;
+    }
+
+    static String computeStandardSizeFromBboxOrPolygon(
+            String defectName, double w, double h, JsonNode polygonNode) {
+        double feret = feretDiameterPx(polygonNode);
+        double lenPx;
+        if (feret > 0) {
+            lenPx = feret;
+        } else if (isCrackAlias(defectName)) {
+            lenPx = Math.hypot(w, h);
+        } else {
+            lenPx = Math.max(w, h);
+        }
+        return String.format(Locale.ROOT, "%.2fpx", lenPx);
     }
     
     /**
@@ -778,17 +930,33 @@ public class TaskProcessService {
         if (className == null || className.isEmpty()) {
             return className;
         }
-        
+
+        String normalized = className.trim();
+        String mappedLookup = normalized;
+        if ("气孔".equals(normalized)) {
+            mappedLookup = "圆形缺陷";
+        } else if ("夹渣".equals(normalized)) {
+            mappedLookup = "条形缺陷";
+        } else if ("凹坑".equals(normalized)) {
+            mappedLookup = "内凹";
+        }
+
         try {
+            if (!mappedLookup.equals(normalized)) {
+                Optional<DefectType> mappedType = defectTypeRepository.findByNameContaining(mappedLookup);
+                if (mappedType.isPresent()) {
+                    return mappedType.get().getName();
+                }
+            }
             // 尝试从数据库模糊匹配
-            Optional<DefectType> matchedType = defectTypeRepository.findByNameContaining(className);
+            Optional<DefectType> matchedType = defectTypeRepository.findByNameContaining(normalized);
             if (matchedType.isPresent()) {
                 return matchedType.get().getName();
             }
         } catch (Exception e) {
             logger.debug("模糊匹配缺陷类型失败: className={}", className);
         }
-        
+
         // 如果没找到匹配，返回原名称
         return className;
     }

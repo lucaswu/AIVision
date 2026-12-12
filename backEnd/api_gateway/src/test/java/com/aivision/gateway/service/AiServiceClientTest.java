@@ -190,4 +190,29 @@ class AiServiceClientTest {
         assertEquals(TaskErrorClassifier.DISK_FULL, TaskErrorClassifier.classify(ex).getCode());
         verify(restTemplate, times(1)).postForEntity(eq(BASE + "/inference/submit"), any(), eq(String.class));
     }
+
+    @Test
+    void runBatchInference_ShouldForwardStandardSize() throws Exception {
+        String id = "task-10-b1";
+        statusSequence(id, "{\"status\":\"completed\",\"progress\":1,\"total\":1}");
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/result"), eq(String.class)))
+            .thenReturn(ResponseEntity.ok("{\"results\":[{\"image_path\":\"/app/data/files/p/a.dcm\","
+                + "\"width\":1000,\"height\":400,"
+                + "\"rois\":[{\"detections\":["
+                + "{\"class_name\":\"圆形缺陷\",\"confidence\":0.9,\"bbox\":[10,10,30,30],\"size\":\"20.00px\",\"length_px\":20.0,\"aspect_ratio\":1.0},"
+                + "{\"class_name\":\"条形缺陷\",\"confidence\":0.85,\"bbox\":[50,10,170,30],\"size\":\"120.50px\",\"length_px\":120.5,\"aspect_ratio\":6.0}"
+                + "]}]}]}"));
+
+        AiServiceClient.BatchInferenceResult result = client.runBatchInference(
+            List.of("/p/a.dcm"), id, null, null, null);
+
+        String a = result.getResults().get("/p/a.dcm");
+        assertNotNull(a);
+        var root = mapper.readTree(a);
+        assertEquals("圆形缺陷", root.path("results").get(0).path("strName").asText());
+        assertEquals("20.00px", root.path("results").get(0).path("size").asText());
+        assertEquals("条形缺陷", root.path("results").get(1).path("strName").asText());
+        assertEquals("120.50px", root.path("results").get(1).path("size").asText());
+        assertEquals(6.0, root.path("results").get(1).path("aspect_ratio").asDouble(), 1e-6);
+    }
 }

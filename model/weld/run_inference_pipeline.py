@@ -66,6 +66,7 @@ DEBUG_STEP = False
 from convert.pj.yolo_roi_extractor import WeldROIDetector  # noqa: E402
 from utils.pipeline_utils import FontRenderer, load_image  # noqa: E402
 from utils import detection_pipeline as rfdet_pipeline  # noqa: E402
+from utils.defect_sizing import apply_standard_defect_sizing  # noqa: E402
 from utils.weld_correction import WeldOrientationCorrector  # noqa: E402
 from utils.weld_locaiont_0 import WeldSeamLocator, DEFAULT_LOCATION_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc0  # noqa: E402
 from utils.weld_locaiont_1 import WeldDefectPositionDetector, DEFAULT_LOCATION1_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc1  # noqa: E402
@@ -565,6 +566,7 @@ class InferencePipelineRunner:
                 # 输入预处理：16bit / DICOM 先转换为 8bit，再进入后续既有流程
                 rois, weld_location, defect_position, width, height, correction_info, corrected_img = \
                     self._process_image(processing_path)
+                apply_standard_defect_sizing(rois)
                 label = correction_info.get('label', 0)
                 transform = LABEL_TO_FRONTEND_TRANSFORM.get(label, {"rotation": 0, "flip": False})
 

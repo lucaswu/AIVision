@@ -542,6 +542,18 @@ public class AiServiceClient {
                             
                             defectMap.put("strName", mappedName);
                             defectMap.put("score", String.format("%.4f", defect.path("confidence").asDouble()));
+                            if (defect.hasNonNull("size") && !defect.path("size").asText("").isBlank()) {
+                                defectMap.put("size", defect.path("size").asText());
+                            }
+                            if (defect.hasNonNull("points")) {
+                                defectMap.put("points", defect.path("points").asInt());
+                            }
+                            if (defect.hasNonNull("length_px")) {
+                                defectMap.put("length_px", defect.path("length_px").asDouble());
+                            }
+                            if (defect.hasNonNull("aspect_ratio")) {
+                                defectMap.put("aspect_ratio", defect.path("aspect_ratio").asDouble());
+                            }
                             
                             // 优先使用 polygon (vvContour)，如果没有则用 bbox 转换
                             JsonNode polygon = defect.path("polygon");
