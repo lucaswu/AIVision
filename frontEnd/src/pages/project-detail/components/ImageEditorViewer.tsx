@@ -39,7 +39,6 @@ import {
   RightOutlined,
   ZoomInOutlined,
   ZoomOutOutlined,
-  DragOutlined,
   BorderOutlined,
   BgColorsOutlined,
   RotateLeftOutlined,
@@ -69,6 +68,8 @@ import {
   FullscreenExitOutlined,
   RightOutlined as CollapseRightOutlined, // 为了区分普通向右箭头
   ScanOutlined,
+  EyeOutlined,
+  EyeInvisibleOutlined,
 } from "@ant-design/icons";
 import { useRequest, useDebounceFn } from "ahooks";
 import { reportAPI, defectTypeAPI, getUserId, defectRecordAPI, weldJointAPI, ocrAPI, snrAPI, doubleWireAPI, type OcrRecognizeResult, type RegionSnrResult, type DoubleWireResult } from "../../../utils/api";
@@ -125,6 +126,18 @@ import {
   stepHistoryBackward,
   stepHistoryForward,
 } from "./imageEditorHistory";
+import {
+  clampBottomReviewPanelHeight,
+  countDefectsByWeldJoint,
+  DEFAULT_REVIEW_PANEL_HEIGHT,
+  getDefaultWeldFilter,
+  matchesWeldFilter,
+  resolveNewDefectWeldJointId,
+  resolveWeldFilterAfterJointsChange,
+  WELD_FILTER_ALL,
+  WELD_FILTER_UNASSIGNED,
+  type WeldJointFilter,
+} from "./imageEditorWeldFilter";
 
 const { Content, Sider } = Layout;
 const { Title, Text, Link } = Typography;
@@ -320,43 +333,6 @@ interface HistorySnapshot {
 // --- 数学工具函数 ---
 const HANDLE_SIZE = 8;
 const ROTATE_HANDLE_OFFSET = 30;
-const FLOATING_ACTION_BAR_MARGIN = 16;
-
-function clampFloatingActionBarPosition(
-  position: { x: number; y: number },
-  containerWidth: number,
-  containerHeight: number,
-  barWidth: number,
-  barHeight: number
-) {
-  const minX = FLOATING_ACTION_BAR_MARGIN;
-  const minY = FLOATING_ACTION_BAR_MARGIN;
-  const maxX = Math.max(minX, containerWidth - barWidth - FLOATING_ACTION_BAR_MARGIN);
-  const maxY = Math.max(minY, containerHeight - barHeight - FLOATING_ACTION_BAR_MARGIN);
-
-  return {
-    x: Math.min(Math.max(position.x, minX), maxX),
-    y: Math.min(Math.max(position.y, minY), maxY),
-  };
-}
-
-function getDefaultFloatingReviewPanelPosition(
-  containerWidth: number,
-  containerHeight: number,
-  panelWidth: number,
-  panelHeight: number
-) {
-  return clampFloatingActionBarPosition(
-    {
-      x: containerWidth - panelWidth - FLOATING_ACTION_BAR_MARGIN,
-      y: FLOATING_ACTION_BAR_MARGIN,
-    },
-    containerWidth,
-    containerHeight,
-    panelWidth,
-    panelHeight
-  );
-}
 
 function createEmptyIqiVisualization(): IqiVisualizationData {
   return {
@@ -869,97 +845,38 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   // --- Full Screen Ref ---
   const editorContainerRef = useRef<HTMLDivElement>(null);
   const viewerAreaRef = useRef<HTMLDivElement>(null);
-  const floatingReviewPanelRef = useRef<HTMLDivElement>(null);
-  const floatingReviewPanelDragRef = useRef({
+  const [isFullScreen, setIsFullScreen] = useState(false);
+
+  // --- 底部审核面板高度调节 ---
+  const [reviewPanelHeight, setReviewPanelHeight] = useState<number>(DEFAULT_REVIEW_PANEL_HEIGHT);
+  const [isResizingReviewPanel, setIsResizingReviewPanel] = useState(false);
+  const reviewPanelResizeRef = useRef({
     active: false,
     pointerId: -1,
-    startPointer: { x: 0, y: 0 },
-    startPosition: { x: 0, y: 0 },
+    startY: 0,
+    startHeight: DEFAULT_REVIEW_PANEL_HEIGHT,
   });
-  const [isFullScreen, setIsFullScreen] = useState(false);
-  const [floatingReviewPanelPosition, setFloatingReviewPanelPosition] = useState<{ x: number; y: number } | null>(null);
-  const [isFloatingReviewPanelDragging, setIsFloatingReviewPanelDragging] = useState(false);
 
   useEffect(() => {
+    const syncBottomPanelHeight = () => {
+      const containerHeight = editorContainerRef.current?.getBoundingClientRect().height || 0;
+      if (containerHeight > 0) {
+        setReviewPanelHeight(prev => clampBottomReviewPanelHeight(prev, containerHeight));
+      }
+    };
+
     const handleFullScreenChange = () => {
       setIsFullScreen(!!document.fullscreenElement);
-      setFloatingReviewPanelPosition(null);
+      window.requestAnimationFrame(syncBottomPanelHeight);
     };
+
     document.addEventListener('fullscreenchange', handleFullScreenChange);
+    window.addEventListener('resize', syncBottomPanelHeight);
     return () => {
       document.removeEventListener('fullscreenchange', handleFullScreenChange);
+      window.removeEventListener('resize', syncBottomPanelHeight);
     };
   }, []);
-
-  useEffect(() => {
-    if (!selectedFile) {
-      setFloatingReviewPanelPosition(null);
-      setIsFloatingReviewPanelDragging(false);
-      floatingReviewPanelDragRef.current.active = false;
-      floatingReviewPanelDragRef.current.pointerId = -1;
-    }
-  }, [selectedFile]);
-
-  useEffect(() => {
-    if (!selectedFile) return;
-
-    let frameId = 0;
-    const syncFloatingReviewPanelPosition = () => {
-      cancelAnimationFrame(frameId);
-      frameId = window.requestAnimationFrame(() => {
-        const container = viewerAreaRef.current;
-        const panel = floatingReviewPanelRef.current;
-        if (!container || !panel) return;
-
-        const containerRect = container.getBoundingClientRect();
-        const panelRect = panel.getBoundingClientRect();
-        if (containerRect.width <= 0 || containerRect.height <= 0 || panelRect.width <= 0 || panelRect.height <= 0) {
-          return;
-        }
-
-        setFloatingReviewPanelPosition(prev => {
-          const nextPosition = prev
-            ? clampFloatingActionBarPosition(
-                prev,
-                containerRect.width,
-                containerRect.height,
-                panelRect.width,
-                panelRect.height
-              )
-            : getDefaultFloatingReviewPanelPosition(
-                containerRect.width,
-                containerRect.height,
-                panelRect.width,
-                panelRect.height
-              );
-
-          if (prev && prev.x === nextPosition.x && prev.y === nextPosition.y) {
-            return prev;
-          }
-          return nextPosition;
-        });
-      });
-    };
-
-    syncFloatingReviewPanelPosition();
-
-    const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => syncFloatingReviewPanelPosition())
-      : null;
-
-    if (resizeObserver) {
-      if (viewerAreaRef.current) resizeObserver.observe(viewerAreaRef.current);
-      if (floatingReviewPanelRef.current) resizeObserver.observe(floatingReviewPanelRef.current);
-    }
-
-    window.addEventListener('resize', syncFloatingReviewPanelPosition);
-
-    return () => {
-      cancelAnimationFrame(frameId);
-      window.removeEventListener('resize', syncFloatingReviewPanelPosition);
-      resizeObserver?.disconnect();
-    };
-  }, [selectedFile, isFullScreen]);
 
   const toggleFullScreen = () => {
     if (onToggleFullScreen) {
@@ -975,69 +892,50 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     }
   };
 
-  const handleFloatingReviewPanelPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || !floatingReviewPanelPosition) return;
-
+  const handleReviewPanelResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
 
-    floatingReviewPanelDragRef.current = {
+    reviewPanelResizeRef.current = {
       active: true,
       pointerId: e.pointerId,
-      startPointer: { x: e.clientX, y: e.clientY },
-      startPosition: floatingReviewPanelPosition,
+      startY: e.clientY,
+      startHeight: reviewPanelHeight,
     };
-    setIsFloatingReviewPanelDragging(true);
+    setIsResizingReviewPanel(true);
     e.currentTarget.setPointerCapture?.(e.pointerId);
   };
 
-  const handleFloatingReviewPanelPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const dragState = floatingReviewPanelDragRef.current;
-    const container = viewerAreaRef.current;
-    const panel = floatingReviewPanelRef.current;
-    if (!dragState.active || dragState.pointerId !== e.pointerId || !container || !panel) return;
+  const handleReviewPanelResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const resizeState = reviewPanelResizeRef.current;
+    if (!resizeState.active || resizeState.pointerId !== e.pointerId) return;
 
     e.preventDefault();
-    const containerRect = container.getBoundingClientRect();
-    const panelRect = panel.getBoundingClientRect();
-    const nextPosition = clampFloatingActionBarPosition(
-      {
-        x: dragState.startPosition.x + (e.clientX - dragState.startPointer.x),
-        y: dragState.startPosition.y + (e.clientY - dragState.startPointer.y),
-      },
-      containerRect.width,
-      containerRect.height,
-      panelRect.width,
-      panelRect.height
-    );
-
-    setFloatingReviewPanelPosition(prev => {
-      if (prev && prev.x === nextPosition.x && prev.y === nextPosition.y) {
-        return prev;
-      }
-      return nextPosition;
-    });
+    const containerHeight = editorContainerRef.current?.getBoundingClientRect().height || 0;
+    const rawHeight = resizeState.startHeight + (resizeState.startY - e.clientY);
+    setReviewPanelHeight(clampBottomReviewPanelHeight(rawHeight, containerHeight));
   };
 
-  const stopFloatingReviewPanelDrag = (pointerId: number) => {
-    if (floatingReviewPanelDragRef.current.pointerId !== pointerId) return;
-    floatingReviewPanelDragRef.current.active = false;
-    floatingReviewPanelDragRef.current.pointerId = -1;
-    setIsFloatingReviewPanelDragging(false);
+  const stopReviewPanelResize = (pointerId: number) => {
+    if (reviewPanelResizeRef.current.pointerId !== pointerId) return;
+    reviewPanelResizeRef.current.active = false;
+    reviewPanelResizeRef.current.pointerId = -1;
+    setIsResizingReviewPanel(false);
   };
 
-  const handleFloatingReviewPanelPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (floatingReviewPanelDragRef.current.pointerId !== e.pointerId) return;
+  const handleReviewPanelResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (reviewPanelResizeRef.current.pointerId !== e.pointerId) return;
     e.currentTarget.releasePointerCapture?.(e.pointerId);
-    stopFloatingReviewPanelDrag(e.pointerId);
+    stopReviewPanelResize(e.pointerId);
   };
 
-  const handleFloatingReviewPanelPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
-    stopFloatingReviewPanelDrag(e.pointerId);
+  const handleReviewPanelResizePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    stopReviewPanelResize(e.pointerId);
   };
 
-  const handleFloatingReviewPanelLostCapture = (e: React.PointerEvent<HTMLDivElement>) => {
-    stopFloatingReviewPanelDrag(e.pointerId);
+  const handleReviewPanelResizeLostCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    stopReviewPanelResize(e.pointerId);
   };
 
   //  坐标原点状态管理
@@ -1079,6 +977,10 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   // --- 2. 新增：缺陷类型选择弹窗状态 ---
   const [labelModalVisible, setLabelModalVisible] = useState(false);
   const [selectedLabelCode, setSelectedLabelCode] = useState<string | null>(null);
+  const [selectedLabelWeldJointId, setSelectedLabelWeldJointId] = useState<string | undefined>(undefined);
+
+  // --- 画布缺陷信息总开关 ---
+  const [showDefectsOnCanvas, setShowDefectsOnCanvas] = useState(true);
 
   // --- 3. 新增：位置和尺寸工具状态 ---
   const [positionSizeType, setPositionSizeType] = useState<PositionSizeType | null>(null);
@@ -1141,6 +1043,17 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   // --- 焊口列表（一张底片可以关联多个焊口编号）---
   const [weldJoints, setWeldJoints] = useState<WeldJointDraft[]>([]);
   const originalWeldJointsRef = useRef<WeldJointDraft[]>([]);
+  const [selectedWeldFilter, setSelectedWeldFilter] = useState<WeldJointFilter>(WELD_FILTER_ALL);
+
+  const validWeldJointIds = useMemo(
+    () => new Set(weldJoints.map(joint => joint.id)),
+    [weldJoints]
+  );
+
+  const weldDefectCounts = useMemo(
+    () => countDefectsByWeldJoint([...defectRects, ...defectPolygons, ...defectCircles], weldJoints),
+    [defectRects, defectPolygons, defectCircles, weldJoints]
+  );
 
   // --- 归一化信噪比：6 点手动选择状态 ---
   const [isSelectingNormalizedSnrPoints, setIsSelectingNormalizedSnrPoints] = useState(false);
@@ -1469,6 +1382,17 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     observer.observe(imageWrapperRef.current);
     return () => observer.disconnect();
   }, [imageWrapperRef.current]);
+
+  useEffect(() => {
+    if (!canvasContainer) return;
+    updateImageOffset();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      updateImageOffset();
+    });
+    observer.observe(canvasContainer);
+    return () => observer.disconnect();
+  }, [canvasContainer]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -2625,6 +2549,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           setPendingShape(currentDefectRect);
           setPendingShapeType('rect');
           setSelectedLabelCode(null); // 重置选择
+          setSelectedLabelWeldJointId(resolveNewDefectWeldJointId(selectedWeldFilter, weldJoints));
           setLabelModalVisible(true);
         }
         setCurrentDefectRect(null);
@@ -2637,6 +2562,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           setPendingShape(currentDefectCircle);
           setPendingShapeType('circle');
           setSelectedLabelCode(null);
+          setSelectedLabelWeldJointId(resolveNewDefectWeldJointId(selectedWeldFilter, weldJoints));
           setLabelModalVisible(true);
         }
         setCurrentDefectCircle(null);
@@ -2763,6 +2689,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         setPendingShape({ points: currentPolygonPoints });
         setPendingShapeType('polygon');
         setSelectedLabelCode(null);
+        setSelectedLabelWeldJointId(resolveNewDefectWeldJointId(selectedWeldFilter, weldJoints));
         setLabelModalVisible(true);
       } else {
         message.warning("多边形至少需要3个点");
@@ -3000,9 +2927,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       size: '',
       quality: '',
       remark: '',
-      // 只有一个焊口时自动归入该焊口，减少单焊口场景（多数底片）下的手动操作；
-      // 有多个焊口时留空，由用户手动在缺陷卡片中选择所属焊口
-      weldJointId: weldJoints.length === 1 ? weldJoints[0].id : undefined,
+      // 优先使用弹窗选定焊口，其次自动归属当前选中的具体焊口，单焊口时自动归入该焊口
+      weldJointId: resolveNewDefectWeldJointId(selectedWeldFilter, weldJoints, selectedLabelWeldJointId),
     };
 
     // 确定当前有效的0点（原点）：优先使用手动设置的 originPoint，其次使用 AI 检测的 defectOriginPoint
@@ -3158,10 +3084,16 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       updateAllDefects(defectRects, defectPolygons, [...defectCircles, newCircle], true, pixelRatio);
     }
 
+    // 确保新标注的缺陷在画布可见
+    if (!showDefectsOnCanvas) {
+      setShowDefectsOnCanvas(true);
+    }
+
     // 关闭弹窗并清理
     setLabelModalVisible(false);
     setPendingShape(null);
     setSelectedLabelCode(null);
+    setSelectedLabelWeldJointId(undefined);
     message.success(`已标记为: ${label}`);
   };
 
@@ -3213,6 +3145,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         : [{ id: createWeldJointId(), weldNo: '' }];
       setWeldJoints(initialWeldJoints);
       originalWeldJointsRef.current = initialWeldJoints;
+      setSelectedWeldFilter(getDefaultWeldFilter(initialWeldJoints));
 
       // 从 VisionResult 解析 IQI 可视化数据（不单独存 DB，直接读推理结果 JSON）
       setIqiVisualization(parseIqiVisualization(selectedFile.VisionResult));
@@ -3224,7 +3157,10 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       setDefectPolygons([]);
 
       // 从后端加载缺陷记录
-      defectRecordAPI.getByTaskFileId(selectedFile.TaskFileId).then(resp => {
+      const requestedTaskFileId = selectedFile.TaskFileId;
+      defectRecordAPI.getByTaskFileId(requestedTaskFileId).then(resp => {
+        if (prevTaskFileIdRef.current !== requestedTaskFileId) return;
+
         // 在加载回调中同步解析本张图片的0点（优先 originPoint state，降级读取 selectedFile.DefectPosition）
         // 不能依赖 defectOriginPoint state（它在 setDefectOriginPoint 之后才更新，异步竞争）
         // 同理，直接解析 WeldLocation，不能依赖 weldLocationShapes state（异步竞争）
@@ -3252,6 +3188,13 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           setDefectRects(hydratedDefects.rects);
           setDefectCircles(hydratedDefects.circles);
           setDefectPolygons(hydratedDefects.polygons);
+          setSelectedWeldFilter(
+            getDefaultWeldFilter(initialWeldJoints, [
+              ...hydratedDefects.rects,
+              ...hydratedDefects.circles,
+              ...hydratedDefects.polygons,
+            ])
+          );
 
           // 初始化原始数据Ref
           const initialSnapshot = {
@@ -3268,6 +3211,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           setDefectRects([]);
           setDefectCircles([]);
           setDefectPolygons([]);
+          setSelectedWeldFilter(getDefaultWeldFilter(initialWeldJoints, []));
           const emptySnapshot = createEmptyHistorySnapshot<SavedRect, SavedPolygon, SavedCircle>();
           originalDefectsRef.current = emptySnapshot;
           updateHistoryState([emptySnapshot], 0);
@@ -3275,9 +3219,11 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         // 加载完成后延迟标记，允许后续用户操作触发自动保存
         setTimeout(() => { isInitialLoadRef.current = false; }, 100);
       }).catch(() => {
+        if (prevTaskFileIdRef.current !== requestedTaskFileId) return;
         setDefectRects([]);
         setDefectCircles([]);
         setDefectPolygons([]);
+        setSelectedWeldFilter(getDefaultWeldFilter(initialWeldJoints, []));
         const emptySnapshot = createEmptyHistorySnapshot<SavedRect, SavedPolygon, SavedCircle>();
         originalDefectsRef.current = emptySnapshot;
         updateHistoryState([emptySnapshot], 0);
@@ -3309,7 +3255,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       // 使用矫正信息初始化旋转/翻转，让图片以正确方向显示
       const initialImageTransform = buildInitialImageTransform(selectedFile);
       setViewOrientation(initialImageTransform.orientation);
-      // 注意：不重置 isNegative（负片状态在切换图片时保留）
+      // 每次切换图片默认不开启负片
+      setIsNegative(false);
       setPosition(initialImageTransform.position);
       setCalibratePromptModalVisible(false);
       setRecalibratePromptModalVisible(false);
@@ -3323,6 +3270,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       setCurrentPolygonPoints([]);
       setShowDefectList(true); // 每次切换文件，默认展开缺陷列表
       setShowFilmInfo(true);   // 每次切换文件，默认展开底片信息
+      setShowDefectsOnCanvas(true); // 切换底片自动恢复缺陷叠加显示，防止漏检
       setOcrTargetField(null); // 切换文件时退出OCR模式
       setOcrTargetWeldJointId(null);
       setOcrDrawRect(null);
@@ -3348,6 +3296,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       setPendingShape(null);
       setLabelModalVisible(false);
       setSelectedLabelCode(null);
+      setSelectedLabelWeldJointId(undefined);
       setHoveredDefectKey(null);
       setExpandedDefects(new Set());
     }
@@ -3441,7 +3390,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     }
   };
 
-  const [isNegative, setIsNegative] = useState(true);
+  const [isNegative, setIsNegative] = useState(false);
 
   const handleSave = async () => {
     if (!selectedFile) return;
@@ -3687,6 +3636,18 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       updateAllDefects(defectRects, defectPolygons, newArr, true);
     }
     // 触发自动保存 (updateAllDefects 改变了 state, useEffect 会监听到并触发)
+    if (
+      field === 'weldJointId' &&
+      selectedWeldFilter !== WELD_FILTER_ALL &&
+      !matchesWeldFilter(value, selectedWeldFilter, validWeldJointIds)
+    ) {
+      const targetWeldNo = weldJoints.find(joint => joint.id === value)?.weldNo;
+      message.info(
+        value
+          ? `已转移至焊口 ${targetWeldNo || '(未命名焊口)'}`
+          : '已移至未分配'
+      );
+    }
   };
 
   const deleteDefect = (type: 'rect' | 'polygon' | 'circle', index: number) => {
@@ -3702,7 +3663,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
   // --- 焊口列表操作（一张底片可以维护多个焊口编号）---
   const handleAddWeldJoint = () => {
-    setWeldJoints(prev => [...prev, { id: createWeldJointId(), weldNo: '' }]);
+    const newJoint: WeldJointDraft = { id: createWeldJointId(), weldNo: '' };
+    setWeldJoints(prev => [...prev, newJoint]);
+    setSelectedWeldFilter(newJoint.id);
   };
 
   const handleUpdateWeldJointNo = (id: string, weldNo: string) => {
@@ -3710,15 +3673,24 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   };
 
   const handleRemoveWeldJoint = (id: string) => {
+    const affectedCount =
+      defectRects.filter(item => item.weldJointId === id).length +
+      defectPolygons.filter(item => item.weldJointId === id).length +
+      defectCircles.filter(item => item.weldJointId === id).length;
+
+    const filtered = weldJoints.filter(joint => joint.id !== id);
     // 焊口编号栏始终保留至少一行输入框
-    setWeldJoints(prev => {
-      const next = prev.filter(joint => joint.id !== id);
-      return next.length > 0 ? next : [{ id: createWeldJointId(), weldNo: '' }];
-    });
+    const nextJoints = filtered.length > 0 ? filtered : [{ id: createWeldJointId(), weldNo: '' }];
+    setWeldJoints(nextJoints);
+    setSelectedWeldFilter(prev => resolveWeldFilterAfterJointsChange(prev, nextJoints));
+
     // 解除该焊口下所有缺陷的归属，避免残留悬空引用
     setDefectRects(prev => prev.map(item => (item.weldJointId === id ? { ...item, weldJointId: undefined } : item)));
     setDefectPolygons(prev => prev.map(item => (item.weldJointId === id ? { ...item, weldJointId: undefined } : item)));
     setDefectCircles(prev => prev.map(item => (item.weldJointId === id ? { ...item, weldJointId: undefined } : item)));
+    if (affectedCount > 0) {
+      message.info(`该焊口下 ${affectedCount} 条缺陷已移至未分配`);
+    }
     if (ocrTargetWeldJointId === id) {
       setOcrTargetField(null);
       setOcrTargetWeldJointId(null);
@@ -3866,7 +3838,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   const handleResetFilmInfo = () => {
     if (!selectedFile) return;
     filmInfoForm.setFieldsValue(originalFilmInfoRef.current);
-    setWeldJoints(originalWeldJointsRef.current.map(joint => ({ ...joint })));
+    const restoredJoints = originalWeldJointsRef.current.map(joint => ({ ...joint }));
+    setWeldJoints(restoredJoints);
+    setSelectedWeldFilter(prev => resolveWeldFilterAfterJointsChange(prev, restoredJoints));
     message.success("底片信息已重置");
     // 触发自动保存以同步后端
     autoSaveFilmInfo();
@@ -3987,7 +3961,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           border: `1px solid ${item.color || '#f0f0f0'}`,
           borderLeft: `5px solid ${item.color || '#f0f0f0'}`,
           borderRadius: '4px',
-          marginBottom: '8px',
+          marginBottom: 0,
           padding: isExpanded ? '12px' : '8px 12px',
           transition: 'all 0.2s',
           boxShadow: hoveredDefectKey === defectKey ? '0 4px 12px rgba(0,0,0,0.15)' : 'none',
@@ -4158,85 +4132,88 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     );
   };
 
-  const renderReviewInfoPanelContent = () => (
-    <Space direction="vertical" style={{ width: '100%' }} size={24}>
-      <div>
+  const activeWeldLabel = useMemo(() => {
+    if (selectedWeldFilter === WELD_FILTER_ALL) return '全部焊口';
+    if (selectedWeldFilter === WELD_FILTER_UNASSIGNED) return '未分配';
+    const matched = weldJoints.find(joint => joint.id === selectedWeldFilter);
+    return matched?.weldNo?.trim() ? matched.weldNo.trim() : '未命名焊口';
+  }, [selectedWeldFilter, weldJoints]);
+
+  const filteredDefectEntries = useMemo(() => {
+    const entries: Array<{
+      item: DefectBase;
+      originalIndex: number;
+      type: 'rect' | 'polygon' | 'circle';
+    }> = [];
+
+    defectRects.forEach((item, originalIndex) => {
+      if (matchesWeldFilter(item.weldJointId, selectedWeldFilter, validWeldJointIds)) {
+        entries.push({ item, originalIndex, type: 'rect' });
+      }
+    });
+    defectPolygons.forEach((item, originalIndex) => {
+      if (matchesWeldFilter(item.weldJointId, selectedWeldFilter, validWeldJointIds)) {
+        entries.push({ item, originalIndex, type: 'polygon' });
+      }
+    });
+    defectCircles.forEach((item, originalIndex) => {
+      if (matchesWeldFilter(item.weldJointId, selectedWeldFilter, validWeldJointIds)) {
+        entries.push({ item, originalIndex, type: 'circle' });
+      }
+    });
+
+    return entries;
+  }, [defectRects, defectPolygons, defectCircles, selectedWeldFilter, validWeldJointIds]);
+
+  const renderBottomReviewPanelBody = () => (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {/* 第一行：底片信息（可折叠，横向网格） */}
+      {showFilmInfo && (
         <div
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            marginBottom: 12,
-            cursor: 'pointer',
-            userSelect: 'none',
-            backgroundColor: '#e6f7ff',
-            padding: '8px 12px',
-            borderRadius: '4px'
+            background: '#fafafa',
+            border: '1px solid #f0f0f0',
+            borderRadius: 6,
+            padding: '8px 10px',
           }}
-          onClick={() => setShowFilmInfo(!showFilmInfo)}
         >
-          {showFilmInfo ?
-            <UpOutlined style={{ fontSize: '12px', color: '#1890ff', marginRight: 8 }} /> :
-            <DownOutlined style={{ fontSize: '12px', color: '#1890ff', marginRight: 8 }} />
-          }
-          <Title level={5} style={{ margin: 0, fontSize: '15px', flex: 1 }}>底片信息</Title>
-          <Tooltip title="重置底片信息" getPopupContainer={getEditorPopupContainer}>
-            <Button
-              type="text"
-              size="small"
-              icon={<ReloadOutlined />}
-              onClick={(e) => { e.stopPropagation(); handleResetFilmInfo(); }}
-            />
-          </Tooltip>
-        </div>
-
-        {showFilmInfo && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: 8,
+            }}
+          >
+            <Text strong style={{ fontSize: 13, color: '#262626' }}>
+              底片信息
+            </Text>
+            <Tooltip title="重置底片信息" getPopupContainer={getEditorPopupContainer}>
+              <Button
+                type="text"
+                size="small"
+                icon={<ReloadOutlined />}
+                onClick={handleResetFilmInfo}
+              >
+                重置
+              </Button>
+            </Tooltip>
+          </div>
           <Form
             form={filmInfoForm}
             layout="horizontal"
             size="small"
-            labelCol={{ style: { width: '7em' } }}
+            labelCol={{ style: { width: '6.5em' } }}
             wrapperCol={{ style: { flex: 1, minWidth: 0 } }}
             labelAlign="left"
-            style={{ padding: '0 8px' }}
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
+              gap: '8px 14px',
+            }}
             onValuesChange={autoSaveFilmInfo}
           >
-            <Form.Item label="焊口编号" style={{ marginBottom: 12 }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {weldJoints.map((joint) => {
-                  const isThisRowTarget = ocrTargetField === 'weldId' && ocrTargetWeldJointId === joint.id;
-                  const isThisRowLoading = ocrLoadingField === 'weldId' && ocrLoadingWeldJointId === joint.id;
-                  const isAnyOcrLoading = ocrLoadingField !== null;
-                  return (
-                    <Space.Compact key={joint.id} style={{ width: '100%' }}>
-                      <Tooltip title={isThisRowTarget ? '点击取消OCR' : 'OCR框选识别'} getPopupContainer={getEditorPopupContainer}>
-                        <Button
-                          size="small"
-                          icon={<ScanOutlined spin={isThisRowLoading} />}
-                          type={isThisRowTarget ? 'primary' : 'default'}
-                          onClick={() => handleWeldJointOcrClick(joint.id)}
-                          disabled={!selectedFile || !imageReady || (isAnyOcrLoading && !isThisRowLoading)}
-                        />
-                      </Tooltip>
-                      <Input
-                        placeholder="输入焊口编号"
-                        value={joint.weldNo}
-                        onChange={(e) => handleUpdateWeldJointNo(joint.id, e.target.value)}
-                      />
-                      <Button
-                        size="small"
-                        danger
-                        icon={<DeleteOutlined />}
-                        onClick={() => handleRemoveWeldJoint(joint.id)}
-                      />
-                    </Space.Compact>
-                  );
-                })}
-                <Button size="small" type="dashed" block icon={<PlusOutlined />} onClick={handleAddWeldJoint}>
-                  添加焊口
-                </Button>
-              </div>
-            </Form.Item>
-            <Form.Item label="片号" style={{ marginBottom: 12 }}>
+            <Form.Item label="片号" style={{ marginBottom: 0 }}>
               <Space.Compact style={{ width: '100%' }}>
                 <Tooltip title={ocrTargetField === 'filmNumber' ? '点击取消OCR' : 'OCR框选识别'} getPopupContainer={getEditorPopupContainer}>
                   <Button
@@ -4252,7 +4229,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 </Form.Item>
               </Space.Compact>
             </Form.Item>
-            <Form.Item label="部件规格" style={{ marginBottom: 12 }}>
+            <Form.Item label="部件规格" style={{ marginBottom: 0 }}>
               <Space.Compact style={{ width: '100%' }}>
                 <Tooltip title={ocrTargetField === 'specification' ? '点击取消OCR' : 'OCR框选识别'} getPopupContainer={getEditorPopupContainer}>
                   <Button
@@ -4268,7 +4245,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 </Form.Item>
               </Space.Compact>
             </Form.Item>
-            <Form.Item label="检验日期" style={{ marginBottom: 12 }}>
+            <Form.Item label="检验日期" style={{ marginBottom: 0 }}>
               <Space.Compact style={{ width: '100%' }}>
                 <Tooltip title={ocrTargetField === 'inspectionDate' ? '点击取消OCR' : 'OCR框选识别'} getPopupContainer={getEditorPopupContainer}>
                   <Button
@@ -4284,20 +4261,24 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 </Form.Item>
               </Space.Compact>
             </Form.Item>
-             <Form.Item label="底片像素值" style={{ marginBottom: 12 }}>
+            <Form.Item label="底片像素值" style={{ marginBottom: 0 }}>
               <Form.Item noStyle shouldUpdate={(prevValues, currentValues) => prevValues.filmPixelValue !== currentValues.filmPixelValue}>
                 {({ getFieldValue }) => {
                   const filmPixelValue = getFieldValue('filmPixelValue');
                   return (
                     <div
+                      title={filmPixelValue || undefined}
                       style={{
                         width: '100%',
                         minHeight: 24,
-                        padding: '1px 11px',
+                        padding: '1px 8px',
                         border: '1px solid #d9d9d9',
                         borderRadius: 6,
-                        background: '#fafafa',
+                        background: '#ffffff',
                         lineHeight: '22px',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
                       }}
                     >
                       {filmPixelValue || <Text type="secondary">暂无结果</Text>}
@@ -4309,8 +4290,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 <Input />
               </Form.Item>
             </Form.Item>
-
-            <Form.Item label="双丝分辨率" style={{ marginBottom: 12 }}>
+            <Form.Item label="双丝分辨率" style={{ marginBottom: 0 }}>
               <div style={{ display: 'flex', width: '100%' }}>
                 <Form.Item name="resolution" noStyle>
                   <Input
@@ -4331,8 +4311,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 </Button>
               </div>
             </Form.Item>
-            
-            <Form.Item label="归一化信噪比" style={{ marginBottom: 12 }}>
+            <Form.Item label="归一化信噪比" style={{ marginBottom: 0 }}>
               <div style={{ display: 'flex', width: '100%' }}>
                 <Form.Item name="normalizedSnr" noStyle>
                   <Input
@@ -4353,23 +4332,26 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 </Button>
               </div>
             </Form.Item>
-
-            <Form.Item label="底片黑度" style={{ marginBottom: 12 }}>
+            <Form.Item label="底片黑度" style={{ marginBottom: 0 }}>
               <div style={{ display: 'flex', width: '100%' }}>
                 <Form.Item noStyle shouldUpdate={(prevValues, currentValues) => prevValues.filmDensity !== currentValues.filmDensity}>
                   {({ getFieldValue }) => {
                     const filmDensity = getFieldValue('filmDensity');
                     return (
                       <div
+                        title={filmDensity || undefined}
                         style={{
                           flex: 1,
                           minWidth: 0,
                           minHeight: 24,
-                          padding: '1px 11px',
+                          padding: '1px 8px',
                           border: '1px solid #d9d9d9',
                           borderRadius: 6,
-                          background: '#fafafa',
+                          background: '#ffffff',
                           lineHeight: '22px',
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
                         }}
                       >
                         {filmDensity || <Text type="secondary">暂无结果</Text>}
@@ -4391,7 +4373,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 </Form.Item>
               </div>
             </Form.Item>
-            <Form.Item label="像质计灵敏度" style={{ marginBottom: 12 }}>
+            <Form.Item label="像质计灵敏度" style={{ marginBottom: 0 }}>
               <div style={{ display: 'flex', width: '100%' }}>
                 <Form.Item name="sensitivity" noStyle>
                   <Input
@@ -4411,30 +4393,146 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
               </div>
             </Form.Item>
           </Form>
+        </div>
+      )}
+
+      {/* 第二行：焊口选择与管理栏 */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 8,
+          padding: '6px 10px',
+          background: '#fafafa',
+          borderRadius: 6,
+          border: '1px solid #f0f0f0',
+        }}
+      >
+        <Text strong style={{ fontSize: 13, color: '#262626', marginRight: 2 }}>
+          焊口编号
+        </Text>
+
+        {(weldJoints.length > 1 || weldDefectCounts.unassigned > 0 || selectedWeldFilter === WELD_FILTER_ALL) && (
+          <Button
+            size="small"
+            type={selectedWeldFilter === WELD_FILTER_ALL ? 'primary' : 'default'}
+            onClick={() => setSelectedWeldFilter(WELD_FILTER_ALL)}
+          >
+            全部 ({weldDefectCounts.total})
+          </Button>
         )}
+
+        {weldJoints.map((joint) => {
+          const isSelected = selectedWeldFilter === joint.id;
+          const isThisRowTarget = ocrTargetField === 'weldId' && ocrTargetWeldJointId === joint.id;
+          const isThisRowLoading = ocrLoadingField === 'weldId' && ocrLoadingWeldJointId === joint.id;
+          const isAnyOcrLoading = ocrLoadingField !== null;
+          const jointDefectCount = weldDefectCounts.byWeldJointId[joint.id] ?? 0;
+
+          return (
+            <div
+              key={joint.id}
+              onClick={() => setSelectedWeldFilter(joint.id)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 6px',
+                borderRadius: 6,
+                cursor: 'pointer',
+                border: `1px solid ${isSelected ? '#1890ff' : '#d9d9d9'}`,
+                background: isSelected ? '#e6f7ff' : '#ffffff',
+                transition: 'all 0.2s',
+              }}
+            >
+              <Tooltip title={isThisRowTarget ? '点击取消OCR' : 'OCR框选识别'} getPopupContainer={getEditorPopupContainer}>
+                <Button
+                  size="small"
+                  icon={<ScanOutlined spin={isThisRowLoading} />}
+                  type={isThisRowTarget ? 'primary' : 'text'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedWeldFilter(joint.id);
+                    handleWeldJointOcrClick(joint.id);
+                  }}
+                  disabled={!selectedFile || !imageReady || (isAnyOcrLoading && !isThisRowLoading)}
+                />
+              </Tooltip>
+              <Input
+                size="small"
+                placeholder="输入焊口编号"
+                value={joint.weldNo}
+                style={{ width: 120 }}
+                onFocus={() => setSelectedWeldFilter(joint.id)}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => handleUpdateWeldJointNo(joint.id, e.target.value)}
+              />
+              <Tag color={isSelected || jointDefectCount > 0 ? 'blue' : 'default'} style={{ margin: 0 }}>
+                {jointDefectCount}
+              </Tag>
+              <Tooltip title="删除焊口" getPopupContainer={getEditorPopupContainer}>
+                <Button
+                  size="small"
+                  type="text"
+                  danger
+                  icon={<DeleteOutlined />}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleRemoveWeldJoint(joint.id);
+                  }}
+                />
+              </Tooltip>
+            </div>
+          );
+        })}
+
+        {(weldDefectCounts.unassigned > 0 || selectedWeldFilter === WELD_FILTER_UNASSIGNED) && (
+          <Button
+            size="small"
+            type={selectedWeldFilter === WELD_FILTER_UNASSIGNED ? 'primary' : 'default'}
+            onClick={() => setSelectedWeldFilter(WELD_FILTER_UNASSIGNED)}
+            style={
+              selectedWeldFilter === WELD_FILTER_UNASSIGNED
+                ? { background: '#fa8c16', borderColor: '#fa8c16' }
+                : { color: '#d46b08', borderColor: '#ffd591', background: '#fff7e6' }
+            }
+          >
+            未分配 ({weldDefectCounts.unassigned})
+          </Button>
+        )}
+
+        <Button size="small" type="dashed" icon={<PlusOutlined />} onClick={handleAddWeldJoint}>
+          添加焊口
+        </Button>
       </div>
 
-      {/* <Divider style={{ margin: '0' }} /> */}
-
+      {/* 第三行：缺陷信息区（横向多列网格） */}
       <div>
         <div
           style={{
             display: 'flex',
             alignItems: 'center',
-            marginBottom: 12,
+            marginBottom: 8,
             cursor: 'pointer',
             userSelect: 'none',
             backgroundColor: '#e6f7ff',
-            padding: '8px 12px',
-            borderRadius: '4px'
+            padding: '6px 12px',
+            borderRadius: '4px',
           }}
           onClick={() => setShowDefectList(!showDefectList)}
         >
-          {showDefectList ?
-            <UpOutlined style={{ fontSize: '12px', color: '#1890ff', marginRight: 8 }} /> :
+          {showDefectList ? (
+            <UpOutlined style={{ fontSize: '12px', color: '#1890ff', marginRight: 8 }} />
+          ) : (
             <DownOutlined style={{ fontSize: '12px', color: '#1890ff', marginRight: 8 }} />
-          }
-          <Title level={5} style={{ margin: 0, fontSize: '15px', flex: 1 }}>缺陷信息</Title>
+          )}
+          <Title level={5} style={{ margin: 0, fontSize: '14px', flex: 1 }}>
+            缺陷信息
+            <Text type="secondary" style={{ fontSize: 12, fontWeight: 400, marginLeft: 8 }}>
+              · {activeWeldLabel} ({filteredDefectEntries.length})
+            </Text>
+          </Title>
           <Space size={2}>
             <Tooltip title="撤销 (Undo)" getPopupContainer={getEditorPopupContainer}>
               <Button
@@ -4467,110 +4565,36 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         </div>
 
         {showDefectList && (
-          <div style={{ display: 'flex', flexDirection: 'column', padding: '0 4px' }}>
-            {(() => {
-              let globalCount = 0;
-              return (
-                <>
-                  {defectRects.map((rect, idx) => {
-                    const comp = renderDefectCard(rect, idx, 'rect', globalCount);
-                    globalCount++;
-                    return comp;
-                  })}
-                  {defectPolygons.map((poly, idx) => {
-                    const comp = renderDefectCard(poly, idx, 'polygon', globalCount);
-                    globalCount++;
-                    return comp;
-                  })}
-                  {defectCircles.map((circle, idx) => {
-                    const comp = renderDefectCard(circle, idx, 'circle', globalCount);
-                    globalCount++;
-                    return comp;
-                  })}
-
-                  {globalCount === 0 && (
-                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无缺陷标注" />
-                  )}
-                </>
-              );
-            })()}
-          </div>
-        )}
-      </div>
-    </Space>
-  );
-
-  const renderReviewPanelFooter = () => {
-    if (!selectedFile) return null;
-
-    return (
-      <div
-        style={{
-          padding: '16px 14px',
-          borderTop: '1px solid #f0f0f0',
-          background: 'linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, #ffffff 100%)',
-          flexShrink: 0,
-        }}
-      >
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
-          <Button
-            type="primary"
-            block
-            icon={<SaveOutlined />}
-            onClick={handleSave}
-            style={{ height: 40, borderRadius: 6, background: '#1890ff' }}
-          >
-            保存并确认
-          </Button>
-
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '1fr auto 1fr',
-              alignItems: 'center',
-              columnGap: 8,
-            }}
-          >
-            <Button
-              icon={<LeftOutlined />}
-              onClick={handleSelectPreviousFile}
-              disabled={selectedFileIndex <= 0}
-              style={{ width: '100%', height: 36, color: '#8c8c8c' }}
-            >
-              上一个
-            </Button>
+          filteredDefectEntries.length > 0 ? (
             <div
               style={{
-                display: 'flex',
-                alignItems: 'baseline',
-                gap: 4,
-                padding: '0 8px',
-                whiteSpace: 'nowrap',
-                justifyContent: 'center',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))',
+                gap: 10,
+                alignItems: 'start',
               }}
             >
-              <Text strong style={{ fontSize: 16 }}>
-                {selectedFileIndex + 1}
-              </Text>
-              <Text type="secondary" style={{ fontSize: 12, margin: '0 2px' }}>
-                /
-              </Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {files.length}
-              </Text>
+              {filteredDefectEntries.map((entry, displayIndex) =>
+                renderDefectCard(entry.item, entry.originalIndex, entry.type, displayIndex)
+              )}
             </div>
-            <Button
-              onClick={handleSelectNextFile}
-              disabled={selectedFileIndex >= files.length - 1}
-              style={{ width: '100%', height: 36, color: '#1890ff' }}
-            >
-              下一个 <RightOutlined />
-            </Button>
-          </div>
-        </Space>
+          ) : (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              style={{ margin: '8px 0' }}
+              description={
+                selectedWeldFilter === WELD_FILTER_UNASSIGNED
+                  ? '暂无未分配缺陷'
+                  : selectedWeldFilter !== WELD_FILTER_ALL
+                  ? '当前焊口暂无缺陷标注'
+                  : '暂无缺陷标注'
+              }
+            />
+          )
+        )}
       </div>
-    );
-  };
+    </div>
+  );
   return (
 <Content
         ref={editorContainerRef}
@@ -4635,7 +4659,14 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   display: 'flex', alignItems: 'center', justifyContent: 'center',
                   background: activeTool === 'defect' ? '#1890ff' : 'transparent'
                 }}
-                onClick={() => setActiveTool(activeTool === 'defect' ? 'pan' : 'defect')}
+                onClick={() => {
+                  const nextTool = activeTool === 'defect' ? 'pan' : 'defect';
+                  setActiveTool(nextTool);
+                  if (nextTool === 'defect' && !showDefectsOnCanvas) {
+                    setShowDefectsOnCanvas(true);
+                    message.info('已自动显示缺陷信息');
+                  }
+                }}
               />
             </Tooltip>
 
@@ -4731,6 +4762,19 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
               {showPositioningCoords ? '隐藏定位坐标' : '显示定位坐标'}
             </Button>
 
+            <Button
+              icon={showDefectsOnCanvas ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+              onClick={() => setShowDefectsOnCanvas(v => !v)}
+              style={{
+                color: '#fff', fontSize: '12px', height: 28, padding: '0 12px',
+                background: showDefectsOnCanvas ? '#303030' : '#1890ff',
+                border: 'none',
+                borderRadius: '4px', display: 'flex', alignItems: 'center'
+              }}
+            >
+              {showDefectsOnCanvas ? '隐藏缺陷信息' : '显示缺陷信息'}
+            </Button>
+
             <div style={{ background: '#262626', height: 28, borderRadius: '4px', display: 'flex', alignItems: 'center', padding: '0 8px', fontSize: '11px', color: '#8c8c8c' }}>
               <LinkOutlined style={{ transform: 'rotate(-45deg)', marginRight: 4 }} />
                 <div style={{ textAlign: 'center', lineHeight: 1.1 }}>
@@ -4812,8 +4856,8 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   key={selectedFile?.TaskFileId || 'default-canvas'}
                   ref={canvasRef}
                   style={{
-                    maxHeight: "calc(100vh - 280px)",
-                    maxWidth: "100%",
+                    maxHeight: containerSize.h > 0 ? Math.max(120, containerSize.h - 16) : "100%",
+                    maxWidth: containerSize.w > 0 ? Math.max(120, containerSize.w - 16) : "100%",
                     boxShadow: "0 8px 24px rgba(0,0,0,0.2)",
                     display: 'block',
                     userSelect: (activeTool === 'measure' || activeTool === 'calibrate' || activeTool === 'setOrigin' || isSelectingDoubleWireResolutionPoints) ? 'none' : 'auto',
@@ -5161,7 +5205,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   {(() => {
                     // 防止切换文件瞬间闪烁：只有当 imageReady 为 true 且当前渲染的文件 ID 与已处理的 ID 一致，且不处于重置过程中时才显示
                     const isFileSynced = selectedFile?.TaskFileId === prevTaskFileIdRef.current;
-                    const shouldShowDefects = imageReady && !isImageResetingRef.current && isFileSynced;
+                    const shouldShowDefects = showDefectsOnCanvas && imageReady && !isImageResetingRef.current && isFileSynced;
 
                     if (!shouldShowDefects) return null;
 
@@ -5177,6 +5221,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                       ? (rawImageWidth || originalSize.w) : (rawImageHeight || originalSize.h);
 
                     return defectRects.map((rect, idx) => {
+                      if (!matchesWeldFilter(rect.weldJointId, selectedWeldFilter, validWeldJointIds)) {
+                        return null;
+                      }
                       let rx = rect.x, ry = rect.y, rw = rect.w, rh = rect.h;
                       if (needsInverse && rimgW > 0 && rimgH > 0) {
                         const p1 = inverseTransformPoint(rx, ry, rimgW, rimgH, corrRotation, corrFlipH);
@@ -5221,7 +5268,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   {/* B. 绘制已保存的多边形 */}
                   {(() => {
                     const isFileSynced = selectedFile?.TaskFileId === prevTaskFileIdRef.current;
-                    const shouldShowDefects = imageReady && !isImageResetingRef.current && isFileSynced;
+                    const shouldShowDefects = showDefectsOnCanvas && imageReady && !isImageResetingRef.current && isFileSynced;
                     if (!shouldShowDefects) return null;
 
                     const corrRotation = selectedFile?.CorrectionRotation ?? 0;
@@ -5232,6 +5279,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                     const rimgH = (normR === 90 || normR === 270) ? (rawImageWidth || originalSize.w) : (rawImageHeight || originalSize.h);
 
                     return defectPolygons.map((poly, idx) => {
+                      if (!matchesWeldFilter(poly.weldJointId, selectedWeldFilter, validWeldJointIds)) {
+                        return null;
+                      }
                       const transformedPoints = poly.points.map(p => {
                         let { x, y } = p;
                         if (needsInverse && rimgW > 0 && rimgH > 0) {
@@ -5273,7 +5323,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   {/* C. 绘制已保存的圆形 */}
                   {(() => {
                     const isFileSynced = selectedFile?.TaskFileId === prevTaskFileIdRef.current;
-                    const shouldShowDefects = imageReady && !isImageResetingRef.current && isFileSynced;
+                    const shouldShowDefects = showDefectsOnCanvas && imageReady && !isImageResetingRef.current && isFileSynced;
                     if (!shouldShowDefects) return null;
 
                     const corrRotation = selectedFile?.CorrectionRotation ?? 0;
@@ -5284,6 +5334,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                     const rimgH = (normR === 90 || normR === 270) ? (rawImageWidth || originalSize.w) : (rawImageHeight || originalSize.h);
 
                     return defectCircles.map((circle, idx) => {
+                      if (!matchesWeldFilter(circle.weldJointId, selectedWeldFilter, validWeldJointIds)) {
+                        return null;
+                      }
                       let { x: cirX, y: cirY } = circle;
                       if (needsInverse && rimgW > 0 && rimgH > 0) {
                         ({ x: cirX, y: cirY } = inverseTransformPoint(cirX, cirY, rimgW, rimgH, corrRotation, corrFlipH));
@@ -5858,125 +5911,6 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
             ) : (
               <Empty description="请从左侧选择图片开始审核" />
             )}
-
-            {/* 窗宽窗位 Slider 控制条 */}
-            {selectedFile && (
-              <div style={{
-                position: 'absolute', bottom: 0, left: 0, right: 0,
-                background: 'rgba(38, 38, 38, 0.85)', padding: '4px 24px',
-                display: 'flex', alignItems: 'center', gap: '32px',
-                borderTop: '1px solid #434343', height: '40px', zIndex: 100
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', flex: 1, gap: '12px' }}>
-                  <span style={{ color: '#fff', fontSize: '12px', whiteSpace: 'nowrap', minWidth: '68px' }}>{windowWidthLabel}</span>
-                  <Slider
-                    min={windowWidthMin}
-                    max={windowWidthMax}
-                    value={windowWidth}
-                    onChange={(val) => setManualWindowLevel(val, windowLevel)}
-                    disabled={isWindowControlPendingOriginal}
-                    style={{ flex: 1, margin: 0 }}
-                    trackStyle={{ backgroundColor: '#1890ff' }} handleStyle={{ borderColor: '#1890ff' }}
-                  />
-                </div>
-                <div style={{ width: 1, height: 16, background: '#595959' }}></div>
-                <div style={{ display: 'flex', alignItems: 'center', flex: 1, gap: '12px' }}>
-                  <span style={{ color: '#fff', fontSize: '12px', whiteSpace: 'nowrap', minWidth: '68px' }}>{windowLevelLabel}</span>
-                  <Slider
-                    min={windowLevelMin}
-                    max={windowLevelMax}
-                    value={windowLevel}
-                    onChange={(val) => setManualWindowLevel(windowWidth, val)}
-                    disabled={isWindowControlPendingOriginal}
-                    style={{ flex: 1, margin: 0 }}
-                    trackStyle={{ backgroundColor: '#1890ff' }} handleStyle={{ borderColor: '#1890ff' }}
-                  />
-                </div>
-                <div style={{ color: isWindowControlPendingOriginal ? '#faad14' : '#8c8c8c', fontSize: '12px', marginLeft: '12px', whiteSpace: 'nowrap' }}>
-                  {windowControlHint}
-                </div>
-              </div>
-            )}
-
-            {selectedFile && (
-              <div
-                ref={floatingReviewPanelRef}
-                style={{
-                  position: 'absolute',
-                  left: floatingReviewPanelPosition?.x ?? 0,
-                  top: floatingReviewPanelPosition?.y ?? 0,
-                  visibility: floatingReviewPanelPosition ? 'visible' : 'hidden',
-                  width: isReviewPanelCollapsed ? 'min(220px, calc(100% - 32px))' : 'min(340px, calc(100% - 32px))',
-                  maxHeight: isReviewPanelCollapsed ? undefined : 'calc(100% - 32px)',
-                  background: 'rgba(255, 255, 255, 0.98)',
-                  border: '1px solid #e8e8e8',
-                  borderRadius: 12,
-                  boxShadow: isFloatingReviewPanelDragging ? '0 12px 28px rgba(0,0,0,0.22)' : '0 8px 24px rgba(0,0,0,0.16)',
-                  zIndex: 120,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  overflow: 'hidden',
-                  backdropFilter: 'blur(8px)',
-                  transition: 'width 0.2s ease, box-shadow 0.2s ease',
-                }}
-              >
-                <div
-                  onPointerDown={handleFloatingReviewPanelPointerDown}
-                  onPointerMove={handleFloatingReviewPanelPointerMove}
-                  onPointerUp={handleFloatingReviewPanelPointerUp}
-                  onPointerCancel={handleFloatingReviewPanelPointerCancel}
-                  onLostPointerCapture={handleFloatingReviewPanelLostCapture}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '10px 14px',
-                    borderBottom: isReviewPanelCollapsed ? 'none' : '1px solid #f0f0f0',
-                    cursor: isFloatingReviewPanelDragging ? 'grabbing' : 'grab',
-                    userSelect: 'none',
-                    touchAction: 'none',
-                    background: 'linear-gradient(180deg, #ffffff 0%, #fafafa 100%)',
-                    flexShrink: 0,
-                  }}
-                >
-                  <Space size={8}>
-                    <DragOutlined style={{ color: '#8c8c8c' }} />
-                    <Text strong style={{ color: '#262626' }}>审核信息</Text>
-                  </Space>
-                  <Space size={4}>
-                    {!isReviewPanelCollapsed && (
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        拖动面板
-                      </Text>
-                    )}
-                    <Tooltip
-                      title={isReviewPanelCollapsed ? '展开审核信息' : '收起审核信息'}
-                      getPopupContainer={getEditorPopupContainer}
-                    >
-                      <Button
-                        type="text"
-                        size="small"
-                        icon={isReviewPanelCollapsed ? <VerticalAlignBottomOutlined /> : <VerticalAlignTopOutlined />}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setIsReviewPanelCollapsed(prev => !prev);
-                        }}
-                        style={{ color: '#595959' }}
-                      />
-                    </Tooltip>
-                  </Space>
-                </div>
-                {!isReviewPanelCollapsed && (
-                  <>
-                    <div style={{ padding: '16px 14px 0', overflowY: 'auto', flex: 1, minHeight: 0 }}>
-                      {renderReviewInfoPanelContent()}
-                    </div>
-                    {renderReviewPanelFooter()}
-                  </>
-                )}
-              </div>
-            )}
           </div>
 
           {/* 悬浮工具条 */}
@@ -6012,6 +5946,180 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           )}
 
         </div>
+
+        {/* 窗宽窗位 Slider 控制条（独立占位，不压盖图片底部） */}
+        {selectedFile && (
+          <div style={{
+            flexShrink: 0,
+            background: '#1f1f1f',
+            padding: '0 20px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '24px',
+            borderTop: '1px solid #303030',
+            borderBottom: '1px solid #303030',
+            height: 36,
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', flex: 1, gap: '12px' }}>
+              <span style={{ color: '#fff', fontSize: '12px', whiteSpace: 'nowrap', minWidth: '68px' }}>{windowWidthLabel}</span>
+              <Slider
+                min={windowWidthMin}
+                max={windowWidthMax}
+                value={windowWidth}
+                onChange={(val) => setManualWindowLevel(val, windowLevel)}
+                disabled={isWindowControlPendingOriginal}
+                style={{ flex: 1, margin: 0 }}
+                trackStyle={{ backgroundColor: '#1890ff' }} handleStyle={{ borderColor: '#1890ff' }}
+              />
+            </div>
+            <div style={{ width: 1, height: 16, background: '#595959' }}></div>
+            <div style={{ display: 'flex', alignItems: 'center', flex: 1, gap: '12px' }}>
+              <span style={{ color: '#fff', fontSize: '12px', whiteSpace: 'nowrap', minWidth: '68px' }}>{windowLevelLabel}</span>
+              <Slider
+                min={windowLevelMin}
+                max={windowLevelMax}
+                value={windowLevel}
+                onChange={(val) => setManualWindowLevel(windowWidth, val)}
+                disabled={isWindowControlPendingOriginal}
+                style={{ flex: 1, margin: 0 }}
+                trackStyle={{ backgroundColor: '#1890ff' }} handleStyle={{ borderColor: '#1890ff' }}
+              />
+            </div>
+            <div style={{ color: isWindowControlPendingOriginal ? '#faad14' : '#8c8c8c', fontSize: '12px', marginLeft: '8px', whiteSpace: 'nowrap' }}>
+              {windowControlHint}
+            </div>
+          </div>
+        )}
+
+        {/* 下方停靠审核信息区 */}
+        {selectedFile && (
+          <div
+            style={{
+              flexShrink: 0,
+              height: isReviewPanelCollapsed ? 'auto' : reviewPanelHeight,
+              background: '#ffffff',
+              borderTop: '1px solid #e8e8e8',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }}
+          >
+            {/* 顶部拖拽调高分隔条 */}
+            {!isReviewPanelCollapsed && (
+              <div
+                onPointerDown={handleReviewPanelResizePointerDown}
+                onPointerMove={handleReviewPanelResizePointerMove}
+                onPointerUp={handleReviewPanelResizePointerUp}
+                onPointerCancel={handleReviewPanelResizePointerCancel}
+                onLostPointerCapture={handleReviewPanelResizeLostCapture}
+                title="上下拖动调整审核区高度"
+                style={{
+                  height: 6,
+                  flexShrink: 0,
+                  cursor: 'ns-resize',
+                  touchAction: 'none',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: isResizingReviewPanel ? '#e6f7ff' : '#fafafa',
+                  borderBottom: '1px solid #f0f0f0',
+                }}
+              >
+                <div
+                  style={{
+                    width: 40,
+                    height: 3,
+                    borderRadius: 2,
+                    background: isResizingReviewPanel ? '#1890ff' : '#d9d9d9',
+                  }}
+                />
+              </div>
+            )}
+
+            {/* 固定审核操作顶栏 */}
+            <div
+              style={{
+                flexShrink: 0,
+                minHeight: 38,
+                padding: '6px 14px',
+                borderBottom: isReviewPanelCollapsed ? 'none' : '1px solid #f0f0f0',
+                background: 'linear-gradient(180deg, #ffffff 0%, #fafafa 100%)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+              }}
+            >
+              <Space size={8} wrap>
+                <Text strong style={{ color: '#262626' }}>审核信息</Text>
+                <Tag color="blue" style={{ margin: 0 }}>
+                  共 {weldDefectCounts.total} 处缺陷
+                </Tag>
+                {!isReviewPanelCollapsed && (
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: '0 4px', height: 'auto', fontSize: 12 }}
+                    onClick={() => setShowFilmInfo(prev => !prev)}
+                  >
+                    {showFilmInfo ? '收起底片信息' : '展开底片信息'}
+                  </Button>
+                )}
+              </Space>
+
+              <Space size={8} wrap>
+                <Button
+                  size="small"
+                  icon={<LeftOutlined />}
+                  onClick={handleSelectPreviousFile}
+                  disabled={selectedFileIndex <= 0}
+                >
+                  上一个
+                </Button>
+                <Text style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                  <Text strong>{selectedFileIndex + 1}</Text>
+                  <Text type="secondary"> / {files.length}</Text>
+                </Text>
+                <Button
+                  size="small"
+                  onClick={handleSelectNextFile}
+                  disabled={selectedFileIndex >= files.length - 1}
+                >
+                  下一个 <RightOutlined />
+                </Button>
+                <Button
+                  type="primary"
+                  size="small"
+                  icon={<SaveOutlined />}
+                  onClick={handleSave}
+                  style={{ background: '#1890ff' }}
+                >
+                  保存并确认
+                </Button>
+                <Tooltip
+                  title={isReviewPanelCollapsed ? '展开审核信息' : '收起审核信息'}
+                  getPopupContainer={getEditorPopupContainer}
+                >
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={isReviewPanelCollapsed ? <VerticalAlignTopOutlined /> : <VerticalAlignBottomOutlined />}
+                    onClick={() => setIsReviewPanelCollapsed(prev => !prev)}
+                    style={{ color: '#595959' }}
+                  />
+                </Tooltip>
+              </Space>
+            </div>
+
+            {/* 可滚动审核内容区 */}
+            {!isReviewPanelCollapsed && (
+              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '8px 14px 12px' }}>
+                {renderBottomReviewPanelBody()}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 底部状态条 */}
         <div style={{ height: 28, background: '#f8f9fa', borderTop: '1px solid #e9ecef', display: 'flex', alignItems: 'center', padding: '0 16px', fontSize: '11px', color: '#6c757d' }}>
@@ -6116,7 +6224,12 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           title="选择缺陷类型"
           open={labelModalVisible}
           onOk={handleLabelConfirm}
-          onCancel={() => { setLabelModalVisible(false); setPendingShape(null); setSelectedLabelCode(null); }}
+          onCancel={() => {
+            setLabelModalVisible(false);
+            setPendingShape(null);
+            setSelectedLabelCode(null);
+            setSelectedLabelWeldJointId(undefined);
+          }}
           okText="确认"
           cancelText="取消"
           width={320}
@@ -6128,9 +6241,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           {!isDefectTypesFromBackend && (
             <Alert message="缺陷类型加载失败，使用默认数据" type="warning" showIcon style={{ marginBottom: 12 }} />
           )}
-          <div style={{ marginBottom: 16 }}>请选择当前区域的缺陷类型：</div>
+          <div style={{ marginBottom: 8 }}>请选择当前区域的缺陷类型：</div>
           <Select
-            style={{ width: '100%' }}
+            style={{ width: '100%', marginBottom: weldJoints.length > 1 ? 12 : 0 }}
             placeholder="请选择"
             value={selectedLabelCode}
             onChange={setSelectedLabelCode}
@@ -6147,6 +6260,26 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
               </Option>
             ))}
           </Select>
+          {weldJoints.length > 1 && (
+            <>
+              <div style={{ marginBottom: 8 }}>所属焊口：</div>
+              <Select
+                style={{ width: '100%' }}
+                allowClear
+                placeholder="选择所属焊口（可留空）"
+                value={selectedLabelWeldJointId}
+                onChange={(val) => setSelectedLabelWeldJointId(val)}
+                onClear={() => setSelectedLabelWeldJointId(undefined)}
+                getPopupContainer={() => editorContainerRef.current || document.body}
+              >
+                {weldJoints.map((joint) => (
+                  <Option key={joint.id} value={joint.id}>
+                    {joint.weldNo || '(未命名焊口)'}
+                  </Option>
+                ))}
+              </Select>
+            </>
+          )}
         </Modal>
 
       </Content >
