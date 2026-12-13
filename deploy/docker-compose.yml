@@ -164,6 +164,9 @@ services:
       # 持久卷，重启/重建容器只要硬件和权重没变就直接复用，不用重新构建。
       - INFERENCE_USE_TENSORRT=${INFERENCE_USE_TENSORRT:-true}
       - TRT_ENGINE_CACHE_DIR=/app/model/engine_cache
+      # 是否信任 DICOM/DICONDE 文件内的像素尺寸做缺陷定标（mm 换算/点数）。默认关闭：
+      # 部分设备写入的是探测器平面间距、未计几何放大，直接使用会算错尺寸。
+      - DICOM_TRUST_FILE_PIXEL_SIZE=${DICOM_TRUST_FILE_PIXEL_SIZE:-false}
       - INFERENCE_TLS_CERT_FILE=/opt/model-mtls/inference.crt
       - INFERENCE_TLS_KEY_FILE=/opt/model-mtls/inference.key
       - INFERENCE_TLS_CA_FILE=/opt/model-mtls/ca.crt

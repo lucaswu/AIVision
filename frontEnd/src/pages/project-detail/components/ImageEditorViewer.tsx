@@ -81,6 +81,7 @@ import { fileThumbnailPath } from "../../../utils/constans";
 import { TaskFile, Report, DefectType, DefectRecord } from "../../../utils/data";
 import GeometricMeasureTool from '../tool/GeometricMeasureTool';
 import { useWindowLevelTool,preprocessToGrayCache } from '../tool/WindowLevelTool';
+import { registerImageSource } from "../../../utils/highBitImage";
 import Ruler from '../tool/Ruler';
 import DefectMarking, { DrawingType } from '../tool/DefectMarking';
 import PositionAndSizeTool, { PositionSizeType } from '../tool/PositionAndSizeTool';
@@ -1708,6 +1709,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         // 并发预加载时，可能多个请求同时完成，只保留第一个
         if (!getBlobCache(file.FileId)) {
           const f = new File([blob], file.FileName || 'image.png', { type: blob.type || 'image/png' });
+          registerImageSource(f, url);
           setBlobCache(file.FileId, f);
           // blob 缓存完成后立即在后台预处理灰度数据，用户切换时直接命中缓存
           preprocessToGrayCache(f).catch(() => { /* 预处理失败静默处理 */ });
@@ -1827,6 +1829,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       .then(blob => {
         if (originalFetchAborted) return;
         const originalFile = new File([blob], targetFileName, { type: blob.type || 'image/bmp' });
+        registerImageSource(originalFile, previewUrl);
         setBlobCache(targetFileId, originalFile);
         // 原图到达后立即替换（无论当前显示的是 JPEG 还是空）
         setImageFile(originalFile);

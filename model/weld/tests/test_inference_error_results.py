@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import errno
+import os
 import sys
 import tempfile
 import unittest
@@ -69,6 +70,127 @@ class PrepareImageInputsTest(unittest.TestCase):
                                side_effect=OSError(errno.ENOSPC, "No space left on device")):
             with self.assertRaises(OSError):
                 rip.prepare_image_inputs([img], self.root / "prepared")
+
+
+def _write_dicom(path: Path, pixels: np.ndarray, **extra) -> Path:
+    from pydicom.dataset import Dataset, FileMetaDataset
+    from pydicom.uid import DigitalXRayImageStorageForPresentation, ExplicitVRLittleEndian, generate_uid
+
+    ds = Dataset()
+    ds.file_meta = FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds.file_meta.MediaStorageSOPClassUID = DigitalXRayImageStorageForPresentation
+    ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+    ds.SOPClassUID = DigitalXRayImageStorageForPresentation
+    ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID
+    ds.Modality = "DX"
+    ds.Rows, ds.Columns = pixels.shape
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.BitsAllocated = ds.BitsStored = 16
+    ds.HighBit = 15
+    ds.PixelRepresentation = 0
+    ds.PixelData = pixels.astype(np.uint16).tobytes()
+    for keyword, value in extra.items():
+        setattr(ds, keyword, value)
+    ds.save_as(path, enforce_file_format=True)
+    return path
+
+
+class PrepareDicomInputTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_diconde_converted_to_8bit_with_metadata(self):
+        pixels = np.arange(64 * 48, dtype=np.uint16).reshape(64, 48) * 20
+        src = _write_dicom(self.root / "weld.diconde", pixels, PixelSpacing=[0.05, 0.05])
+
+        prepared, failures = rip.prepare_image_inputs([src], self.root / "prepared", "det")
+
+        self.assertEqual(failures, [])
+        self.assertTrue(prepared[0].converted_to_8bit)
+        self.assertAlmostEqual(prepared[0].dicom_metadata["file_pixel_spacing_mm"], 0.05)
+        out = cv2.imread(str(prepared[0].processing_path), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(out.dtype, np.uint8)
+        self.assertEqual(out.shape, pixels.shape)
+
+    def test_extensionless_dicom_detected_by_magic(self):
+        src = _write_dicom(self.root / "a.dcm", np.full((8, 8), 1000, dtype=np.uint16))
+        renamed = src.rename(self.root / "IMG0001")
+
+        prepared, failures = rip.prepare_image_inputs([renamed], self.root / "prepared", "det")
+
+        self.assertEqual(failures, [])
+        self.assertTrue(prepared[0].converted_to_8bit)
+        self.assertIsNotNone(prepared[0].dicom_metadata)
+
+    def test_collect_images_accepts_extensionless_dicom(self):
+        dicom = _write_dicom(self.root / "a.dcm", np.full((8, 8), 1000, dtype=np.uint16)).rename(self.root / "IMG0001")
+        vendor = _write_dicom(self.root / "b.dcm", np.full((8, 8), 1000, dtype=np.uint16)).rename(self.root / "scan.xrd")
+        png = self.root / "c.png"
+        cv2.imwrite(str(png), np.zeros((8, 8), dtype=np.uint8))
+        notes = self.root / "notes.txt"
+        notes.write_text("not an image")
+        file_list = self.root / "list.txt"
+        file_list.write_text("\n".join(str(p) for p in (dicom, vendor, png, notes)))
+
+        from_list = rip.collect_images(None, file_list, None)
+        from_dir = rip.collect_images(self.root, None, None)
+
+        self.assertEqual(set(from_list), {dicom, vendor, png})
+        self.assertEqual(set(from_dir), {dicom, vendor, png})
+
+    def test_png_has_no_dicom_metadata(self):
+        img = self.root / "a.png"
+        cv2.imwrite(str(img), np.zeros((8, 8), dtype=np.uint8))
+        prepared, _ = rip.prepare_image_inputs([img], self.root / "prepared", "det")
+        self.assertIsNone(prepared[0].dicom_metadata)
+
+
+class RunnerPixelSizeTest(unittest.TestCase):
+    """文件内像素尺寸仅在 DICOM_TRUST_FILE_PIXEL_SIZE 开启时参与缺陷定标，默认关闭。"""
+
+    def _run(self, env, metadata):
+        process = mock.Mock(return_value=([], [], None, 8, 8, {"label": 0}, None))
+        runner = _make_runner(process)
+        image_input = rip.PreparedImageInput(
+            original_path=Path("/app/data/files/p/a.dcm"),
+            processing_path=Path("/app/data/files/p/a.png"),
+            converted_to_8bit=True,
+            dicom_metadata=metadata,
+        )
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(rip, "apply_standard_defect_sizing") as sizing:
+            os.environ.pop("DICOM_TRUST_FILE_PIXEL_SIZE", None)
+            os.environ.update(env)
+            result = runner.run([image_input])[0]
+        return result, sizing.call_args.args
+
+    def test_default_off_reports_file_value_but_does_not_calibrate(self):
+        result, args = self._run({}, {"file_pixel_spacing_mm": 0.05})
+
+        self.assertEqual(args[1], None)
+        self.assertEqual(result["file_pixel_spacing_mm"], 0.05)
+        self.assertIsNone(result["pixel_size_mm"])
+        self.assertIsNone(result["pixel_size_source"])
+
+    def test_on_calibrates_with_file_value(self):
+        result, args = self._run({"DICOM_TRUST_FILE_PIXEL_SIZE": "true"}, {"file_pixel_spacing_mm": 0.05})
+
+        self.assertEqual(args[1], 0.05)
+        self.assertEqual(result["pixel_size_mm"], 0.05)
+        self.assertEqual(result["pixel_size_source"], "file")
+
+    def test_non_dicom_fields_are_null(self):
+        result, args = self._run({"DICOM_TRUST_FILE_PIXEL_SIZE": "true"}, None)
+
+        self.assertIsNone(args[1])
+        self.assertIsNone(result["file_pixel_spacing_mm"])
+        self.assertIsNone(result["pixel_size_mm"])
 
 
 class RunnerErrorEntryTest(unittest.TestCase):

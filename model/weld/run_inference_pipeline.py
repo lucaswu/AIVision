@@ -67,6 +67,7 @@ from convert.pj.yolo_roi_extractor import WeldROIDetector  # noqa: E402
 from utils.pipeline_utils import FontRenderer, load_image  # noqa: E402
 from utils import detection_pipeline as rfdet_pipeline  # noqa: E402
 from utils.defect_sizing import apply_standard_defect_sizing  # noqa: E402
+from utils.dicom_io import DICOM_EXTS, is_dicom_file, read_dicom, resolve_pixel_size_mm  # noqa: E402
 from utils.weld_correction import WeldOrientationCorrector  # noqa: E402
 from utils.weld_locaiont_0 import WeldSeamLocator, DEFAULT_LOCATION_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc0  # noqa: E402
 from utils.weld_locaiont_1 import WeldDefectPositionDetector, DEFAULT_LOCATION1_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc1  # noqa: E402
@@ -88,14 +89,7 @@ except ImportError as _iqi_err:
     _IQI_IMPORT_ERROR = str(_iqi_err)
     print(f"[警告] IQIInferencer 加载失败，IQI 功能不可用: {_IQI_IMPORT_ERROR}")
 
-try:
-    import pydicom
-except ImportError:
-    pydicom = None
-
-
-SUPPORTED_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.dcm', '.dicom', '.dic', '.diconde')
-DICOM_EXTS = {'.dcm', '.dicom', '.dic', '.diconde'}
+SUPPORTED_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff') + tuple(sorted(DICOM_EXTS))
 HIGH_BIT_EXTS = {'.png', '.tif', '.tiff'} | DICOM_EXTS
 
 # 矫正 label (0-7) 到前端 CSS transform 的映射
@@ -117,6 +111,7 @@ class PreparedImageInput:
     original_path: Path
     processing_path: Path
     converted_to_8bit: bool = False
+    dicom_metadata: Optional[Dict[str, Any]] = None
 
 
 def _normalize_to_uint8(image: np.ndarray,
@@ -145,35 +140,11 @@ def _normalize_to_uint8(image: np.ndarray,
     return out
 
 
-def _read_dicom_for_conversion(path: Path) -> Tuple[np.ndarray, bool]:
-    if pydicom is None:
-        raise RuntimeError("pydicom 未安装，无法读取 DICOM；请在推理镜像中安装 pydicom")
-
-    ds = pydicom.dcmread(str(path), force=True)
-    if not hasattr(ds, "PixelData"):
-        raise RuntimeError("DICOM 缺少 PixelData")
-
-    arr = ds.pixel_array
-    samples_per_pixel = int(getattr(ds, "SamplesPerPixel", 1) or 1)
-    if arr.ndim == 4:
-        arr = arr[0]
-    if arr.ndim == 3 and samples_per_pixel == 1:
-        arr = arr[0]
-
-    arr = arr.astype(np.float32)
-    slope = float(getattr(ds, "RescaleSlope", 1.0))
-    intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-    if samples_per_pixel == 1:
-        arr = arr * slope + intercept
-
-    invert = str(getattr(ds, "PhotometricInterpretation", "")).upper() == "MONOCHROME1"
-    return arr, invert
-
-
-def _read_image_for_preprocessing(path: Path) -> Tuple[np.ndarray, bool]:
-    ext = path.suffix.lower()
-    if ext in DICOM_EXTS:
-        return _read_dicom_for_conversion(path)
+def _read_image_with_metadata(path: Path) -> Tuple[np.ndarray, bool, Optional[Dict[str, Any]]]:
+    """读取原图。DICOM/DICONDE（按扩展名或 DICM 标记识别）额外返回元数据，其余格式元数据为 None。"""
+    if is_dicom_file(path):
+        dicom_image = read_dicom(path)
+        return dicom_image.pixels, dicom_image.invert, dicom_image.metadata
 
     image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     if image is None:
@@ -182,12 +153,17 @@ def _read_image_for_preprocessing(path: Path) -> Tuple[np.ndarray, bool]:
     invert = False
     if image.ndim == 3 and image.shape[2] == 4:
         image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    return image, invert, None
+
+
+def _read_image_for_preprocessing(path: Path) -> Tuple[np.ndarray, bool]:
+    image, invert, _ = _read_image_with_metadata(path)
     return image, invert
 
 
-def _needs_8bit_conversion(path: Path, image: np.ndarray) -> bool:
+def _needs_8bit_conversion(path: Path, image: np.ndarray, is_dicom: bool = False) -> bool:
     ext = path.suffix.lower()
-    if ext in DICOM_EXTS:
+    if is_dicom or ext in DICOM_EXTS:
         return True
     if ext not in HIGH_BIT_EXTS:
         return False
@@ -232,8 +208,8 @@ def prepare_image_inputs(
 
 
 def _prepare_image_input(image_path: Path, prepared_root: Path) -> PreparedImageInput:
-    image, invert = _read_image_for_preprocessing(image_path)
-    if not _needs_8bit_conversion(image_path, image):
+    image, invert, dicom_metadata = _read_image_with_metadata(image_path)
+    if not _needs_8bit_conversion(image_path, image, is_dicom=dicom_metadata is not None):
         return PreparedImageInput(original_path=image_path, processing_path=image_path, converted_to_8bit=False)
 
     image_8 = _normalize_to_uint8(image, invert=invert)
@@ -251,6 +227,7 @@ def _prepare_image_input(image_path: Path, prepared_root: Path) -> PreparedImage
         original_path=image_path,
         processing_path=prepared_path,
         converted_to_8bit=True,
+        dicom_metadata=dicom_metadata,
     )
 
 
@@ -439,6 +416,13 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _is_supported_image(path: Path) -> bool:
+    """按扩展名识别；无扩展名 / 厂商自定义扩展名的 DICONDE 按 DICM 文件头识别。"""
+    if not path.is_file():
+        return False
+    return path.suffix.lower() in SUPPORTED_IMAGE_EXTS or is_dicom_file(path)
+
+
 def collect_images(image_dir: Optional[Path], file_list_path: Optional[Path], max_images: Optional[int]) -> List[Path]:
     image_paths = []
     
@@ -452,7 +436,7 @@ def collect_images(image_dir: Optional[Path], file_list_path: Optional[Path], ma
                 if not path_str:
                     continue
                 path = Path(path_str)
-                if path.suffix.lower() in SUPPORTED_IMAGE_EXTS and path.is_file():
+                if _is_supported_image(path):
                     image_paths.append(path)
         if not image_paths:
             raise FileNotFoundError(f"文件列表 {file_list_path} 中未包含有效的图像文件")
@@ -463,7 +447,7 @@ def collect_images(image_dir: Optional[Path], file_list_path: Optional[Path], ma
             raise FileNotFoundError(f"输入目录不存在: {image_dir}")
         image_paths = sorted([
             p for p in image_dir.rglob('*')
-            if p.suffix.lower() in SUPPORTED_IMAGE_EXTS and p.is_file()
+            if _is_supported_image(p)
         ])
         if not image_paths:
             raise FileNotFoundError(f"未在 {image_dir} 中找到支持的图像文件")
@@ -566,7 +550,10 @@ class InferencePipelineRunner:
                 # 输入预处理：16bit / DICOM 先转换为 8bit，再进入后续既有流程
                 rois, weld_location, defect_position, width, height, correction_info, corrected_img = \
                     self._process_image(processing_path)
-                apply_standard_defect_sizing(rois)
+                # 文件内像素尺寸仅在 DICOM_TRUST_FILE_PIXEL_SIZE 开启时参与定标（默认关闭，按像素输出）
+                dicom_metadata = image_input.dicom_metadata
+                pixel_size_mm, pixel_size_source = resolve_pixel_size_mm(dicom_metadata)
+                apply_standard_defect_sizing(rois, pixel_size_mm)
                 label = correction_info.get('label', 0)
                 transform = LABEL_TO_FRONTEND_TRANSFORM.get(label, {"rotation": 0, "flip": False})
 
@@ -658,6 +645,9 @@ class InferencePipelineRunner:
                     "ocr": iqi_result,
                     "grayscale_density": grayscale_density,
                     "grayscale_density_regions": grayscale_density_regions,
+                    "file_pixel_spacing_mm": (dicom_metadata or {}).get("file_pixel_spacing_mm"),
+                    "pixel_size_mm": pixel_size_mm,
+                    "pixel_size_source": pixel_size_source,
                 })
             except Exception as exc:
                 print(f"[警告] 处理 {image_path} 时出错: {exc}")

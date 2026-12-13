@@ -6,6 +6,7 @@ import {
   getPreviewInitialWindow,
   isHighBitPreviewCandidate,
   preprocessToGrayCache,
+  registerImageSource,
   renderDisplayDataToCanvas,
   type DecodedGrayscaleImage,
 } from "@/utils/highBitImage";
@@ -72,6 +73,7 @@ const HighBitPreviewImage: React.FC<HighBitPreviewImageProps> = ({
         const file = new File([blob], resolvedName, {
           type: blob.type || "application/octet-stream",
         });
+        registerImageSource(file, src);
 
         await preprocessToGrayCache(file);
         if (cancelled) return;

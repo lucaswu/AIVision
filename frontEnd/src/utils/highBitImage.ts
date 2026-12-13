@@ -33,6 +33,35 @@ const MAX_CACHE_SIZE = 20;
 
 const DICOM_EXTENSIONS = new Set(["dcm", "dicom", "dic", "diconde"]);
 const TIFF_EXTENSIONS = new Set(["tif", "tiff"]);
+// 浏览器 <img> 可直接显示的格式；其余（含无扩展名、厂商自定义扩展名的 DICONDE）都走解码探测
+const BROWSER_NATIVE_EXTENSIONS = new Set(["jpg", "jpeg", "gif", "bmp", "webp", "svg"]);
+const DICOM_MAGIC_OFFSET = 128;
+const DICOM_MIME_TYPE = "application/dicom";
+
+/**
+ * 记录 File 来自哪个预览地址。浏览器无法解码压缩 DICOM/DICONDE 时，
+ * 据此改请求服务端解码接口（/files/preview-decoded）。
+ */
+const imageSourceRegistry = new WeakMap<File, string>();
+
+export function registerImageSource(file: File, previewUrl: string): void {
+  imageSourceRegistry.set(file, previewUrl);
+}
+
+/** /api/v1/files/preview?... → /api/v1/files/preview-decoded?...；不是预览地址时返回 null。 */
+export function getDecodedPreviewUrl(previewUrl: string): string | null {
+  const replaced = previewUrl.replace(/\/files\/preview(\?|$)/, "/files/preview-decoded$1");
+  return replaced === previewUrl ? null : replaced;
+}
+
+/** 第 128 字节处为 "DICM" 即 DICOM/DICONDE 文件。 */
+export async function hasDicomMagic(file: Blob): Promise<boolean> {
+  if (file.size < DICOM_MAGIC_OFFSET + 4) return false;
+  const head = new Uint8Array(
+    await file.slice(DICOM_MAGIC_OFFSET, DICOM_MAGIC_OFFSET + 4).arrayBuffer()
+  );
+  return head[0] === 0x44 && head[1] === 0x49 && head[2] === 0x43 && head[3] === 0x4d;
+}
 
 function getCacheKey(file: File): string {
   return `${file.name}-${file.size}-${file.lastModified}-${file.type}`;
@@ -45,8 +74,10 @@ export function getFileExtension(fileName?: string): string {
 }
 
 export function isHighBitPreviewCandidate(fileName?: string): boolean {
-  const ext = getFileExtension(fileName);
-  return ext === "png" || TIFF_EXTENSIONS.has(ext) || DICOM_EXTENSIONS.has(ext);
+  if (!fileName) return false;
+  const lastDot = fileName.lastIndexOf(".");
+  if (lastDot < 0) return true; // 无扩展名：可能是 DICONDE，交给解码探测
+  return !BROWSER_NATIVE_EXTENSIONS.has(fileName.slice(lastDot + 1).toLowerCase());
 }
 
 function setDecodedCache(key: string, entry: DecodeCacheEntry) {
@@ -91,7 +122,7 @@ export async function preprocessToGrayCache(file: File): Promise<void> {
 export async function decodeImageFile(file: File): Promise<DecodeCacheEntry> {
   const ext = getFileExtension(file.name);
 
-  if (DICOM_EXTENSIONS.has(ext) || file.type === "application/dicom") {
+  if (DICOM_EXTENSIONS.has(ext) || file.type === DICOM_MIME_TYPE) {
     return decodeDicomFile(file);
   }
   if (TIFF_EXTENSIONS.has(ext) || file.type === "image/tiff") {
@@ -99,6 +130,9 @@ export async function decodeImageFile(file: File): Promise<DecodeCacheEntry> {
   }
   if (ext === "png" || file.type === "image/png") {
     return decodePngFile(file);
+  }
+  if (await hasDicomMagic(file)) {
+    return decodeDicomFile(file);
   }
   return decodeBrowserImage(file);
 }
@@ -371,6 +405,54 @@ async function decodeTiffFile(file: File): Promise<DecodeCacheEntry> {
 }
 
 async function decodeDicomFile(file: File): Promise<DecodeCacheEntry> {
+  try {
+    return await decodeDicomInBrowser(file);
+  } catch (localError) {
+    // 压缩传输语法（JPEG 无损 / JPEG-LS / JPEG 2000 / RLE）等浏览器解不了的，交给服务端解码
+    const previewUrl = imageSourceRegistry.get(file);
+    const decodedUrl = previewUrl ? getDecodedPreviewUrl(previewUrl) : null;
+    if (!decodedUrl) throw localError;
+    return decodeDicomViaServer(decodedUrl);
+  }
+}
+
+/**
+ * 服务端解码结果：16 位灰度 PNG（MONOCHROME1 已反相），
+ * 真实像素值 = PNG 值 × X-Pixel-Scale + X-Pixel-Offset。
+ */
+export async function decodeDicomViaServer(decodedUrl: string): Promise<DecodeCacheEntry> {
+  const response = await fetch(decodedUrl);
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const body = await response.json();
+      detail = body?.Message || detail;
+    } catch {
+      /* 非 JSON 错误体 */
+    }
+    throw new Error(`DICOM 服务端解码失败: ${detail}`);
+  }
+
+  const offset = parseHeaderNumber(response.headers.get("X-Pixel-Offset"), 0);
+  const scale = parseHeaderNumber(response.headers.get("X-Pixel-Scale"), 1);
+  const bitsStored = parseHeaderNumber(response.headers.get("X-Bits-Stored"), 16);
+
+  const decoded = decodePng(new Uint8Array(await response.arrayBuffer()));
+  const { width, height, channels, data } = decoded;
+  const gray = new Float32Array(width * height);
+  for (let i = 0; i < gray.length; i += 1) {
+    gray[i] = Number(data[i * channels]) * scale + offset;
+  }
+  return makeDecodedEntry(gray, width, height, bitsStored, "dicom");
+}
+
+function parseHeaderNumber(value: string | null, fallback: number): number {
+  if (value === null) return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+async function decodeDicomInBrowser(file: File): Promise<DecodeCacheEntry> {
   const buffer = await file.arrayBuffer();
   const byteArray = new Uint8Array(buffer);
   const dataSet = dicomParser.parseDicom(byteArray);
@@ -385,6 +467,7 @@ async function decodeDicomFile(file: File): Promise<DecodeCacheEntry> {
   const transferSyntaxUid = dataSet.string("x00020010") ?? "1.2.840.10008.1.2";
   const slope = dataSet.floatString("x00281053") ?? 1;
   const intercept = dataSet.floatString("x00281052") ?? 0;
+  const photometric = (dataSet.string("x00280004") ?? "").trim().toUpperCase();
   const pixelDataElement = dataSet.elements.x7fe00010;
 
   if (!width || !height || !pixelDataElement) {
@@ -440,7 +523,25 @@ async function decodeDicomFile(file: File): Promise<DecodeCacheEntry> {
     throw new Error("暂不支持该 DICOM 像素格式");
   }
 
+  if (photometric === "MONOCHROME1") {
+    invertWithinRange(gray);
+  }
+
   return makeDecodedEntry(gray, width, height, bitsStored, "dicom");
+}
+
+/** MONOCHROME1：数值越大越亮的反相存储，保持数值范围内翻转（与推理端灰度采样一致）。 */
+function invertWithinRange(gray: Float32Array): void {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < gray.length; i += 1) {
+    if (gray[i] < min) min = gray[i];
+    if (gray[i] > max) max = gray[i];
+  }
+  const sum = min + max;
+  for (let i = 0; i < gray.length; i += 1) {
+    gray[i] = sum - gray[i];
+  }
 }
 
 function normalizeStoredDicomSample(

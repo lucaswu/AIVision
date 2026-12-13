@@ -208,8 +208,9 @@ public class FileService {
         String originalFilename = file.getOriginalFilename();
         
         try {
-            // 1. 验证文件
-            if (!validateFile(file, failedFiles)) {
+            // 1. 验证文件（返回实际存储用的扩展名；按文件头识别出的 DICOM 统一为 dcm）
+            String fileExtension = validateFile(file, failedFiles);
+            if (fileExtension == null) {
                 return;
             }
 
@@ -232,14 +233,16 @@ public class FileService {
             
             // 2. 生成文件信息
             String fileId = buildFileId(uploadSessionId, normalizedUploadKey);
-            String fileExtension = FilenameUtils.getExtension(originalFilename).toLowerCase();
             String storedName = fileId + "." + fileExtension;
             String objectPath = buildObjectPath(projectId, userId, directory.getDirPath(), storedName);
             String fullPath = objectPath; // 逻辑路径
             
             // 3. 保存文件到存储服务 (Local or MinIO)
             String contentType = file.getContentType();
-            if (contentType == null || contentType.trim().isEmpty()) {
+            if (DicomSupport.isDicomExtension(fileExtension)) {
+                // 浏览器对 DICOM 通常给空或 octet-stream；统一标注，预览时前端据此走 DICOM 解码
+                contentType = DicomSupport.DICOM_MIME_TYPE;
+            } else if (contentType == null || contentType.trim().isEmpty()) {
                 contentType = "application/octet-stream";
             }
             try (InputStream inputStream = file.getInputStream()) {
@@ -275,14 +278,15 @@ public class FileService {
     
     /**
      * 验证单个文件
+     * @return 校验通过时返回存储用的扩展名，否则返回 null（失败原因已写入 failedFiles）
      */
-    private boolean validateFile(MultipartFile file, List<FileUploadResponse.FailedFileInfo> failedFiles) {
+    private String validateFile(MultipartFile file, List<FileUploadResponse.FailedFileInfo> failedFiles) {
         String originalFilename = file.getOriginalFilename();
         
         // 验证文件是否为空
         if (file.isEmpty()) {
             failedFiles.add(new FileUploadResponse.FailedFileInfo(originalFilename, "文件为空"));
-            return false;
+            return null;
         }
         
         // 验证文件大小（与 multipart max-file-size 配置统一，默认 200MB）
@@ -290,18 +294,40 @@ public class FileService {
         if (file.getSize() > maxFileSizeBytes) {
             failedFiles.add(new FileUploadResponse.FailedFileInfo(
                 originalFilename, "文件大小超过" + uploadConfigService.humanReadableSize(maxFileSizeBytes) + "限制"));
-            return false;
+            return null;
         }
         
         // 验证文件类型
-        String fileExtension = FilenameUtils.getExtension(originalFilename).toLowerCase();
-        if (!fileUploadProperties.getAllowedImageTypes().contains(fileExtension)) {
+        String fileExtension = resolveUploadExtension(file);
+        if (fileExtension == null) {
             failedFiles.add(new FileUploadResponse.FailedFileInfo(originalFilename, 
                 "不支持的文件类型，仅支持: " + String.join(", ", fileUploadProperties.getAllowedImageTypes())));
-            return false;
+            return null;
         }
         
-        return true;
+        return fileExtension;
+    }
+
+    /**
+     * 扩展名在白名单内直接通过；否则（无扩展名、厂商自定义扩展名）读取文件头，
+     * 是 DICOM/DICONDE 则按 dcm 存储。不支持时返回 null。
+     */
+    String resolveUploadExtension(MultipartFile file) {
+        String originalFilename = file.getOriginalFilename();
+        String fileExtension = FilenameUtils.getExtension(originalFilename == null ? "" : originalFilename)
+            .toLowerCase(Locale.ROOT);
+        if (fileUploadProperties.getAllowedImageTypes().contains(fileExtension)) {
+            return fileExtension;
+        }
+        try (InputStream in = file.getInputStream()) {
+            if (DicomSupport.hasDicomMagic(in)) {
+                logger.info("按文件头识别为 DICOM/DICONDE: {}", originalFilename);
+                return DicomSupport.NORMALIZED_EXTENSION;
+            }
+        } catch (java.io.IOException e) {
+            logger.warn("读取文件头失败: {}, {}", originalFilename, e.getMessage());
+        }
+        return null;
     }
     
     /**
@@ -351,30 +377,7 @@ public class FileService {
      * 获取文件图片数据 - 直接返回二进制数据
      */
     public FileImageData getFileImageData(String fileId, String projectId, String userId) {
-        // 1. 验证用户角色：管理员可以查看项目中任何文件
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new IllegalArgumentException("用户不存在"));
-        
-        Optional<File> fileOpt;
-        if (user.getRole() == User.Role.ADMIN) {
-            // 管理员权限：仅根据 fileId 和 projectId 查找
-            fileOpt = fileRepository.findByFileIdAndProjectId(fileId, projectId);
-        } else {
-            // 普通用户：必须匹配本人上传的文件
-            fileOpt = fileRepository.findByFileIdAndProjectIdAndUserId(fileId, projectId, userId);
-        }
-
-        if (!fileOpt.isPresent()) {
-            logger.warn("文件查找失败: fileId={}, projectId={}, userId={}, role={}", fileId, projectId, userId, user.getRole());
-            throw new IllegalArgumentException("文件不存在或无权限访问");
-        }
-        
-        File file = fileOpt.get();
-        
-        // 2. 验证是否为图片文件
-        if (!isImageFile(file.getFileExtension())) {
-            throw new IllegalArgumentException("该文件不是图片格式，无法预览");
-        }
+        File file = findAccessibleImageFile(fileId, projectId, userId);
         
         try {
             // 3. 从存储服务读取文件
@@ -403,6 +406,38 @@ public class FileService {
         } catch (Exception e) {
             throw new RuntimeException("获取文件数据失败: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 按预览权限查找图片文件：管理员可访问项目内任何文件，普通用户只能访问本人上传的文件。
+     * @throws IllegalArgumentException 用户/文件不存在、无权限或不是图片
+     */
+    public File findAccessibleImageFile(String fileId, String projectId, String userId) {
+        // 1. 验证用户角色：管理员可以查看项目中任何文件
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new IllegalArgumentException("用户不存在"));
+        
+        Optional<File> fileOpt;
+        if (user.getRole() == User.Role.ADMIN) {
+            // 管理员权限：仅根据 fileId 和 projectId 查找
+            fileOpt = fileRepository.findByFileIdAndProjectId(fileId, projectId);
+        } else {
+            // 普通用户：必须匹配本人上传的文件
+            fileOpt = fileRepository.findByFileIdAndProjectIdAndUserId(fileId, projectId, userId);
+        }
+
+        if (!fileOpt.isPresent()) {
+            logger.warn("文件查找失败: fileId={}, projectId={}, userId={}, role={}", fileId, projectId, userId, user.getRole());
+            throw new IllegalArgumentException("文件不存在或无权限访问");
+        }
+        
+        File file = fileOpt.get();
+        
+        // 2. 验证是否为图片文件
+        if (!isImageFile(file.getFileExtension())) {
+            throw new IllegalArgumentException("该文件不是图片格式，无法预览");
+        }
+        return file;
     }
     
     /**

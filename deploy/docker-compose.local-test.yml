@@ -62,6 +62,7 @@ services:
       - CUDA_VISIBLE_DEVICES=
       # 本地CPU测试没有GPU，TensorRT engine根本构建不了，关掉避免每次启动都白试一遍。
       - INFERENCE_USE_TENSORRT=false
+      - DICOM_TRUST_FILE_PIXEL_SIZE=${DICOM_TRUST_FILE_PIXEL_SIZE:-false}
     ports:
       - "8000:8000"
     networks:

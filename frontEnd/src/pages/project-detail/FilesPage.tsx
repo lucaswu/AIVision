@@ -49,6 +49,7 @@ import { FileTreeNode, UploadConfigResponse } from "../../utils/data";
 import "./FilesPage.css";
 import { filePreviewPath } from "@/utils/constans";
 import HighBitPreviewImage from "@/components/HighBitPreviewImage";
+import { classifyUploadCandidate, type UploadSkipReason } from "@/utils/uploadFilter";
 
 const { Title, Text } = Typography;
 const { Dragger } = Upload;
@@ -179,11 +180,10 @@ const FilesPage: React.FC<FilesPageProps> = ({
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadProgressText, setUploadProgressText] = useState("");
   const [uploadProgressDetail, setUploadProgressDetail] = useState("");
-  // 选择阶段被过滤掉的文件名，按本批选择汇总后统一提示
-  const skippedFilesRef = useRef<{ nonImage: string[]; tooLarge: string[] }>({
-    nonImage: [],
-    tooLarge: [],
-  });
+  // 选择阶段各文件的判定结果（含异步读文件头），按本批选择汇总后统一提示
+  const batchDecisionsRef = useRef<Promise<UploadSkipReason>[]>([]);
+  // 扩展名不在白名单、但按文件头识别为 DICOM/DICONDE 的文件（无扩展名或厂商自定义扩展名）
+  const sniffedDicomFilesRef = useRef(new WeakSet<Blob>());
   // 进度更新节流状态，避免 onprogress 高频 setState 拖垮主线程
   const progressThrottleRef = useRef<{ lastPercent: number; lastTime: number }>({
     lastPercent: -1,
@@ -226,12 +226,10 @@ const FilesPage: React.FC<FilesPageProps> = ({
     () => new Set(uploadConfig.AllowedImageTypes.map((ext) => ext.toLowerCase())),
     [uploadConfig]
   );
-  const uploadAccept = useMemo(
-    () => uploadConfig.AllowedImageTypes.map((ext) => `.${ext}`).join(","),
-    [uploadConfig]
-  );
   const isAllowedImageFile = useCallback(
-    (fileName: string) => allowedImageExtensions.has(getFileExtension(fileName)),
+    (fileName: string, fileObj?: Blob) =>
+      allowedImageExtensions.has(getFileExtension(fileName)) ||
+      (fileObj !== undefined && sniffedDicomFilesRef.current.has(fileObj)),
     [allowedImageExtensions]
   );
 
@@ -757,7 +755,7 @@ const FilesPage: React.FC<FilesPageProps> = ({
     const skippedTooLarge: string[] = [];
     fileList.forEach((file) => {
       const fileName = file.name || file.originFileObj?.name || "";
-      if (!isAllowedImageFile(fileName)) {
+      if (!isAllowedImageFile(fileName, file.originFileObj)) {
         skippedNonImage.push(fileName);
         return;
       }
@@ -1018,7 +1016,8 @@ const FilesPage: React.FC<FilesPageProps> = ({
   const uploadProps: UploadProps = {
     name: "File",
     multiple: true,
-    accept: uploadAccept,
+    // 不设置 accept：rc-upload 在文件夹上传和拖拽时会先按 accept 过滤，
+    // 无扩展名 / 厂商自定义扩展名的 DICONDE 会被静默丢弃。统一由 beforeUpload 按扩展名或文件头判定并提示。
     fileList: fileList,
     onChange: ({ fileList: newFileList }) => {
       if (uploading) return;
@@ -1028,28 +1027,31 @@ const FilesPage: React.FC<FilesPageProps> = ({
     beforeUpload: (file, batch) => {
       if (uploading) return Upload.LIST_IGNORE;
 
-      let ignored = false;
-      if (!isAllowedImageFile(file.name)) {
-        skippedFilesRef.current.nonImage.push(file.name);
-        ignored = true;
-      } else if (file.size > uploadConfig.MaxFileSizeBytes) {
-        skippedFilesRef.current.tooLarge.push(file.name);
-        ignored = true;
-      }
+      const decision = classifyUploadCandidate(file, {
+        isAllowedByName: isAllowedImageFile(file.name),
+        maxFileSizeBytes: uploadConfig.MaxFileSizeBytes,
+        onSniffedDicom: (f) => sniffedDicomFilesRef.current.add(f),
+      });
+      batchDecisionsRef.current.push(decision);
 
-      // antd 会对本批每个文件依次调用 beforeUpload，到最后一个时统一弹一次提示，避免刷屏
+      // antd 会对本批每个文件依次调用 beforeUpload，到最后一个时等本批判定（含异步读文件头）全部完成后统一提示，避免刷屏
       if (file === batch[batch.length - 1]) {
-        const { nonImage, tooLarge } = skippedFilesRef.current;
-        const parts: string[] = [];
-        if (nonImage.length > 0) parts.push(`${nonImage.length} 个非图片文件`);
-        if (tooLarge.length > 0) parts.push(`${tooLarge.length} 个超过 ${formatUploadSize(uploadConfig.MaxFileSizeBytes)} 的文件`);
-        if (parts.length > 0) {
-          message.warning(`已自动忽略 ${parts.join("、")}`);
-        }
-        skippedFilesRef.current = { nonImage: [], tooLarge: [] };
+        const decisions = batchDecisionsRef.current;
+        batchDecisionsRef.current = [];
+        void Promise.all(decisions).then((reasons) => {
+          const nonImage = reasons.filter((r) => r === "nonImage").length;
+          const tooLarge = reasons.filter((r) => r === "tooLarge").length;
+          const parts: string[] = [];
+          if (nonImage > 0) parts.push(`${nonImage} 个非图片文件`);
+          if (tooLarge > 0) parts.push(`${tooLarge} 个超过 ${formatUploadSize(uploadConfig.MaxFileSizeBytes)} 的文件`);
+          if (parts.length > 0) {
+            message.warning(`已自动忽略 ${parts.join("、")}`);
+          }
+        });
       }
 
-      return ignored ? Upload.LIST_IGNORE : false; // 合法文件保留在列表，手动上传
+      // 合法文件保留在列表，手动上传
+      return decision.then((reason) => (reason === null ? false : Upload.LIST_IGNORE));
     },
     onRemove: (file) => {
       if (uploading) return false;

@@ -5,6 +5,7 @@ import com.aivision.gateway.model.FileImageData;
 import com.aivision.gateway.model.FilePreviewResponse;
 import com.aivision.gateway.model.FileUploadResponse;
 import com.aivision.gateway.model.UploadConfigResponse;
+import com.aivision.gateway.service.DicomPreviewService;
 import com.aivision.gateway.service.FileService;
 import com.aivision.gateway.service.ThumbnailService;
 import com.aivision.gateway.service.UploadConfigService;
@@ -36,6 +37,9 @@ public class FileController {
     private ThumbnailService thumbnailService;
 
     @Autowired
+    private DicomPreviewService dicomPreviewService;
+
+    @Autowired
     private UploadConfigService uploadConfigService;
 
     @GetMapping("/upload-config")
@@ -51,7 +55,7 @@ public class FileController {
     @PostMapping(value = "/upload", consumes = "multipart/form-data")
     @Operation(
         summary = "多文件上传",
-        description = "上传多个图片文件到指定目录，支持jpg, jpeg, png, gif, bmp, webp, tif, tiff, dcm等格式，项目ID和用户ID从header获取"
+        description = "上传多个图片文件到指定目录，支持jpg, jpeg, png, gif, bmp, webp, tif, tiff, dcm等格式；无扩展名或厂商自定义扩展名的 DICOM/DICONDE 按文件头识别并以 dcm 存储。项目ID和用户ID从header获取"
     )
     @ApiResponses(value = {
         @io.swagger.v3.oas.annotations.responses.ApiResponse(
@@ -245,6 +249,60 @@ public class FileController {
         }
     }
     
+    /**
+     * DICOM/DICONDE 服务端解码预览
+     * GET /api/v1/files/preview-decoded
+     */
+    @GetMapping("/preview-decoded")
+    @Operation(
+        summary = "DICOM/DICONDE 解码预览",
+        description = "浏览器无法解码压缩 DICOM/DICONDE（JPEG 无损、JPEG-LS、JPEG 2000、RLE）时调用。"
+            + "返回 16 位灰度 PNG，真实像素值 = PNG 值 × X-Pixel-Scale + X-Pixel-Offset；MONOCHROME1 已反相。"
+    )
+    public ResponseEntity<?> previewDecodedFile(
+        @Parameter(description = "文件ID", required = true) @RequestParam("FileId") String fileId,
+        @Parameter(description = "项目ID", required = true) @RequestParam("ProjectId") String projectId,
+        @Parameter(description = "用户ID", required = true) @RequestParam("UserId") String userId) {
+        try {
+            if (fileId == null || fileId.isBlank() || projectId == null || projectId.isBlank()
+                || userId == null || userId.isBlank()) {
+                return ResponseEntity.badRequest()
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                    .body(ApiResponse.error(400, "文件ID、项目ID、用户ID不能为空"));
+            }
+
+            com.aivision.gateway.model.File file = fileService.findAccessibleImageFile(fileId, projectId, userId);
+            DicomPreviewService.DecodedImage decoded = dicomPreviewService.decodeToPng16(file);
+
+            // 原图上传后内容不变（FileId 即版本），解码结果同样可强缓存
+            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                .cacheControl(CacheControl.maxAge(7, TimeUnit.DAYS).cachePrivate())
+                .eTag("\"" + fileId + "-png16\"")
+                .contentType(org.springframework.http.MediaType.IMAGE_PNG)
+                .contentLength(decoded.getPngBytes().length)
+                .header("Access-Control-Expose-Headers", String.join(",", DicomPreviewService.PASSTHROUGH_HEADERS));
+            decoded.getHeaders().forEach(builder::header);
+            return builder.body(decoded.getPngBytes());
+
+        } catch (DicomPreviewService.NotDicomException e) {
+            return ResponseEntity.badRequest()
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(400, e.getMessage()));
+        } catch (DicomPreviewService.UndecodableDicomException e) {
+            return ResponseEntity.unprocessableEntity()
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(422, e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(404)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(404, e.getMessage()));
+        } catch (Exception e) {
+            return ResponseEntity.status(500)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(500, "DICOM 解码预览失败: " + e.getMessage()));
+        }
+    }
+
     /**
      * 删除文件
      * DELETE /api/v1/files/{fileId}

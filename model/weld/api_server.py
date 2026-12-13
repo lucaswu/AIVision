@@ -11,7 +11,6 @@ AIVision 推理服务 API 入口
 import argparse
 import importlib.util
 import json
-import io
 import os
 import subprocess
 import sys
@@ -38,6 +37,7 @@ from model_runtime_manager import (
     RuntimeProfileNotProvisioned,
     RuntimeSwitchInProgress,
 )
+from utils.dicom_io import DICOM_EXTS, DICOM_MAGIC_OFFSET, has_dicom_magic, read_dicom, to_uint16_for_display
 from revision_sets import (
     RevisionSetStateError,
     artifact_path,
@@ -97,7 +97,7 @@ app.add_middleware(
 # 全局状态存储
 inference_tasks: Dict[str, Dict[str, Any]] = {}
 executor = ThreadPoolExecutor(max_workers=2)
-THUMBNAIL_DICOM_EXTENSIONS = {".dcm", ".dicom", ".dic", ".diconde"}
+THUMBNAIL_DICOM_EXTENSIONS = DICOM_EXTS
 THUMBNAIL_TIFF_EXTENSIONS = {".tif", ".tiff"}
 INFERENCE_EXECUTION_MODE = os.environ.get("INFERENCE_EXECUTION_MODE", "direct").strip().lower()
 INFERENCE_PREWARM_ENABLED = os.environ.get("INFERENCE_PREWARM_ENABLED", "true").strip().lower() not in {
@@ -239,38 +239,15 @@ def _decode_tiff_bytes(content: bytes) -> np.ndarray:
 
 
 def _decode_dicom_bytes(content: bytes) -> tuple[np.ndarray, bool]:
-    try:
-        import pydicom
-    except Exception as exc:
-        raise RuntimeError("pydicom 未安装，无法生成 DICOM 缩略图") from exc
-
-    ds = pydicom.dcmread(io.BytesIO(content), force=True)
-    if not hasattr(ds, "PixelData"):
-        raise ValueError("DICOM 缺少 PixelData")
-
-    image = ds.pixel_array
-    samples_per_pixel = int(getattr(ds, "SamplesPerPixel", 1) or 1)
-
-    if image.ndim == 4:
-        image = image[0]
-    if image.ndim == 3 and samples_per_pixel == 1:
-        image = image[0]
-
-    image = image.astype(np.float32)
-
-    if samples_per_pixel == 1:
-        slope = float(getattr(ds, "RescaleSlope", 1.0))
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-        image = image * slope + intercept
-
-    invert = str(getattr(ds, "PhotometricInterpretation", "")).upper() == "MONOCHROME1"
-    return image, invert
+    dicom_image = read_dicom(content)
+    return dicom_image.pixels, dicom_image.invert
 
 
 def _convert_to_thumbnail_jpeg(content: bytes, filename: str, quality: int) -> bytes:
     suffix = Path(filename or "image").suffix.lower()
 
-    if suffix in THUMBNAIL_DICOM_EXTENSIONS:
+    # DICONDE 可能无扩展名或用厂商扩展名，按 DICM 标记兜底识别
+    if suffix in THUMBNAIL_DICOM_EXTENSIONS or has_dicom_magic(content[:DICOM_MAGIC_OFFSET + 4]):
         image, invert = _decode_dicom_bytes(content)
     elif suffix in THUMBNAIL_TIFF_EXTENSIONS:
         image = _decode_tiff_bytes(content)
@@ -1054,6 +1031,71 @@ async def root():
     return {"service": "AIVision Inference Service", "version": "1.0.0"}
 
 
+def _read_shared_source_file(path: str) -> Tuple[Path, bytes]:
+    """读取共享数据卷中的原图，只允许数据目录内的路径。"""
+    source_path = Path(path).resolve()
+    allowed_roots = [
+        Path(os.environ.get("STORAGE_LOCAL_BASE_DIR", "/app/data/files")).resolve(),
+        Path("/app/data/files").resolve(),
+    ]
+    if not any(source_path == root or root in source_path.parents for root in allowed_roots):
+        raise HTTPException(status_code=400, detail="源文件路径不在允许的数据目录内")
+    if not source_path.exists() or not source_path.is_file():
+        raise HTTPException(status_code=404, detail="源文件不存在")
+
+    content = source_path.read_bytes()
+    if not content:
+        raise HTTPException(status_code=400, detail="源文件为空")
+    return source_path, content
+
+
+def _decode_dicom_to_png16_response(content: bytes) -> Response:
+    """DICOM/DICONDE → 16 位灰度 PNG。真实值 = 存储值 * X-Pixel-Scale + X-Pixel-Offset。"""
+    dicom_image = read_dicom(content)
+    pixels, offset, scale = to_uint16_for_display(dicom_image)
+    ok, encoded = cv2.imencode(".png", pixels, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        raise RuntimeError("PNG 编码失败")
+    meta = dicom_image.metadata
+    headers = {
+        "X-Pixel-Offset": repr(float(offset)),
+        "X-Pixel-Scale": repr(float(scale)),
+        "X-Bits-Stored": str(meta.get("bits_stored") or 16),
+        "X-Transfer-Syntax": str(meta.get("transfer_syntax_uid") or ""),
+    }
+    return Response(content=encoded.tobytes(), media_type="image/png", headers=headers)
+
+
+@app.post("/dicom/decode-png16")
+async def decode_dicom_png16(file: UploadFile = FastAPIFile(...)):
+    """解码 DICOM/DICONDE（含 JPEG/JPEG-LS/JPEG 2000/RLE 压缩），返回 16 位灰度 PNG，供浏览器审图器显示。"""
+    try:
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="上传文件为空")
+        return _decode_dicom_to_png16_response(content)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"DICOM 解码失败: {exc}") from exc
+
+
+@app.post("/dicom/decode-png16-path")
+async def decode_dicom_png16_from_path(path: str = Form(...)):
+    """从共享数据卷路径读取 DICOM/DICONDE，返回 16 位灰度 PNG。"""
+    try:
+        _, content = _read_shared_source_file(path)
+        return _decode_dicom_to_png16_response(content)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"DICOM 解码失败: {exc}") from exc
+
+
 @app.post("/thumbnail/convert")
 async def convert_thumbnail(
     file: UploadFile = FastAPIFile(...),
@@ -1084,20 +1126,7 @@ async def convert_thumbnail_from_path(
 ):
     """从共享数据卷路径读取 TIFF/DICOM 原图并同步转换为 JPEG 缩略图字节流。"""
     try:
-        source_path = Path(path).resolve()
-        allowed_roots = [
-            Path(os.environ.get("STORAGE_LOCAL_BASE_DIR", "/app/data/files")).resolve(),
-            Path("/app/data/files").resolve(),
-        ]
-        if not any(source_path == root or root in source_path.parents for root in allowed_roots):
-            raise HTTPException(status_code=400, detail="缩略图源文件路径不在允许的数据目录内")
-        if not source_path.exists() or not source_path.is_file():
-            raise HTTPException(status_code=404, detail="缩略图源文件不存在")
-
-        content = source_path.read_bytes()
-        if not content:
-            raise HTTPException(status_code=400, detail="源文件为空")
-
+        source_path, content = _read_shared_source_file(path)
         safe_quality = max(1, min(100, int(quality)))
         jpeg_bytes = _convert_to_thumbnail_jpeg(content, filename or source_path.name, safe_quality)
         return Response(content=jpeg_bytes, media_type="image/jpeg")
