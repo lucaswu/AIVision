@@ -1,6 +1,9 @@
 #!/bin/bash
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
 # 推理服务起不来时给出可操作的诊断信息，而不是让脚本停在一行 compose 报错上。
 # 注意：这里只做检测和提示，不自动打包/签名/激活模型——签名私钥不应该被自动化
 # 流程碰，"是否要发布一个模型组合"也必须是人做的决定，不能由 rebuild.sh 替你决定。
@@ -32,57 +35,158 @@ diagnose_inference_not_ready() {
   echo "============================================================"
 }
 
+# 快速探测默认镜像加速源是否可达（避免本机无基础镜像时卡 60s 报 TLS handshake timeout）
+mirror_reachable() {
+  curl --noproxy '*' -sSI --connect-timeout 4 --max-time 5 "https://docker.m.daocloud.io/v2/" >/dev/null 2>&1
+}
+
+# 支持可选服务参数：无参数默认 all；也可传 ./rebuild.sh frontend 或 ./rebuild.sh backend frontend
+BUILD_BACKEND=0
+BUILD_FRONTEND=0
+BUILD_AI=0
+BUILD_MODEL_AGENT=0
+IS_PARTIAL=0
+
+if [ $# -eq 0 ]; then
+  BUILD_BACKEND=1
+  BUILD_FRONTEND=1
+  BUILD_AI=1
+  BUILD_MODEL_AGENT=1
+else
+  IS_PARTIAL=1
+  for arg in "$@"; do
+    case "$arg" in
+      all)
+        BUILD_BACKEND=1
+        BUILD_FRONTEND=1
+        BUILD_AI=1
+        BUILD_MODEL_AGENT=1
+        IS_PARTIAL=0
+        ;;
+      backend|api-gateway|gateway)
+        BUILD_BACKEND=1
+        ;;
+      frontend|web)
+        BUILD_FRONTEND=1
+        ;;
+      ai|ai-inference|inference)
+        BUILD_AI=1
+        ;;
+      model-agent|agent)
+        BUILD_MODEL_AGENT=1
+        ;;
+      -h|--help)
+        echo "用法: $0 [all | backend | frontend | ai | model-agent ...]"
+        exit 0
+        ;;
+      *)
+        echo "未知参数: $arg（可选: all, backend, frontend, ai, model-agent）"
+        exit 1
+        ;;
+    esac
+  done
+fi
+
 # 预下载 OCR 模型（如果尚未存在）
 # echo "Checking OCR model weights..."
 # bash model/weld/scripts/download_ocr_models.sh
 
-echo "Building backend..."
-docker build --provenance=false --sbom=false -t aivision-backend:latest -f backEnd/api_gateway/Dockerfile .
-
-echo "Building frontend..."
-docker build --provenance=false --sbom=false -t aivision-frontend:latest ./frontEnd
-
-echo "Building AI inference (weld)..."
-# 构建上下文为 model/ 目录，以便同时访问 weld/ 和 OCR/ 子目录
-docker build --provenance=false --sbom=false -t aivision-ai-inference:latest -f model/weld/Dockerfile.ai model/
-
-echo "Building model-agent..."
-# model-agent 与推理服务分离部署，独占模型库写权限；构建上下文同样是 model/ 目录
-docker build --provenance=false --sbom=false -t aivision-model-agent:latest -f model/weld/Dockerfile.model-agent model/
-
-echo "Restarting services..."
-
-# 释放推理服务端口（宿主机上可能有裸跑的推理进程）。
-# 注意：这里必须是推理端口而不是 8000 —— 训练平台后端占用宿主机 8000，
-# 误杀它会连带停掉训练平台。
-AI_PORT="${AI_INFERENCE_PORT:-8100}"
-PORT_PID=$(lsof -ti ":${AI_PORT}" 2>/dev/null || true)
-if [ -n "$PORT_PID" ]; then
-  echo "Stopping process on port ${AI_PORT} (PID: $PORT_PID)..."
-  kill -9 "$PORT_PID" 2>/dev/null || true
-  for i in $(seq 1 10); do
-    ss -tlnp | grep -q ":${AI_PORT} " || break
-    sleep 1
-  done
+if [ "$BUILD_BACKEND" -eq 1 ]; then
+  echo "Building backend..."
+  docker build --provenance=false --sbom=false -t aivision-backend:latest -f backEnd/api_gateway/Dockerfile .
 fi
 
-cd deploy
-# 注意: docker compose down 不会删除 named volumes（数据库数据安全）
-# 只有 docker compose down -v 才会删除卷
-docker compose down 
-# gateway/frontend 依赖 ai-inference healthy 才会启动；ai-inference 起不来时
-# compose 自己也会返回非零码，这里先不让 set -e 直接掐断脚本，改成走下面的诊断分支。
-set +e
-docker compose up -d
-UP_STATUS=$?
-set -e
+if [ "$BUILD_FRONTEND" -eq 1 ]; then
+  echo "Building frontend..."
+  docker build --provenance=false --sbom=false -t aivision-frontend:latest ./frontEnd
+fi
 
-INFERENCE_STATUS=$(docker inspect -f '{{.State.Status}}' ai-detection-inference 2>/dev/null)
-INFERENCE_HEALTH=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ai-detection-inference 2>/dev/null)
+if [ "$BUILD_AI" -eq 1 ]; then
+  AI_BASE="nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04"
+  if [ "$IS_PARTIAL" -eq 0 ] \
+     && ! docker image inspect "$AI_BASE" >/dev/null 2>&1 \
+     && docker image inspect aivision-ai-inference:latest >/dev/null 2>&1 \
+     && ! mirror_reachable; then
+    echo "WARNING: 本机未缓存基础镜像 ${AI_BASE} 且镜像源暂不可达，复用现有 aivision-ai-inference:latest 跳过重编。"
+  else
+    echo "Building AI inference (weld)..."
+    # 构建上下文为 model/ 目录，以便同时访问 weld/ 和 OCR/ 子目录
+    docker build --provenance=false --sbom=false -t aivision-ai-inference:latest -f model/weld/Dockerfile.ai model/
+  fi
+fi
 
-if [ "$UP_STATUS" -ne 0 ] || [ "$INFERENCE_STATUS" != "running" ] || [ "$INFERENCE_HEALTH" = "unhealthy" ]; then
-  diagnose_inference_not_ready
-  exit 1
+if [ "$BUILD_MODEL_AGENT" -eq 1 ]; then
+  AGENT_BASE="python:3.10-slim"
+  if [ "$IS_PARTIAL" -eq 1 ] \
+     && ! docker image inspect "$AGENT_BASE" >/dev/null 2>&1 \
+     && docker image inspect python:3.11-slim-bookworm >/dev/null 2>&1; then
+    echo "Building model-agent (using local python:3.11-slim-bookworm)..."
+    docker build --provenance=false --sbom=false --build-arg BASE_IMAGE=python:3.11-slim-bookworm -t aivision-model-agent:latest -f model/weld/Dockerfile.model-agent model/
+  elif [ "$IS_PARTIAL" -eq 0 ] \
+     && ! docker image inspect "$AGENT_BASE" >/dev/null 2>&1 \
+     && docker image inspect aivision-model-agent:latest >/dev/null 2>&1 \
+     && ! mirror_reachable; then
+    echo "WARNING: 本机未缓存基础镜像 ${AGENT_BASE} 且镜像源暂不可达，复用现有 aivision-model-agent:latest 跳过重编。"
+  else
+    echo "Building model-agent..."
+    # model-agent 与推理服务分离部署，独占模型库写权限；构建上下文同样是 model/ 目录
+    docker build --provenance=false --sbom=false -t aivision-model-agent:latest -f model/weld/Dockerfile.model-agent model/
+  fi
+fi
+
+AI_PORT="${AI_INFERENCE_PORT:-8100}"
+
+if [ "$IS_PARTIAL" -eq 1 ]; then
+  SERVICES=()
+  [ "$BUILD_BACKEND" -eq 1 ] && SERVICES+=("api-gateway")
+  [ "$BUILD_FRONTEND" -eq 1 ] && SERVICES+=("frontend")
+  [ "$BUILD_AI" -eq 1 ] && SERVICES+=("ai-inference")
+  [ "$BUILD_MODEL_AGENT" -eq 1 ] && SERVICES+=("model-agent")
+
+  echo "Rolling updating services: ${SERVICES[*]}..."
+  cd deploy
+  set +e
+  docker compose up -d --no-deps "${SERVICES[@]}"
+  UP_STATUS=$?
+  set -e
+  if [ "$UP_STATUS" -ne 0 ]; then
+    echo "滚动更新失败，请检查日志。"
+    exit 1
+  fi
+else
+  echo "Restarting services..."
+
+  # 释放推理服务端口（宿主机上可能有裸跑的推理进程）。
+  # 注意：这里必须是推理端口而不是 8000 —— 训练平台后端占用宿主机 8000，
+  # 误杀它会连带停掉训练平台。
+  PORT_PID=$(lsof -ti ":${AI_PORT}" 2>/dev/null || true)
+  if [ -n "$PORT_PID" ]; then
+    echo "Stopping process on port ${AI_PORT} (PID: $PORT_PID)..."
+    kill -9 "$PORT_PID" 2>/dev/null || true
+    for i in $(seq 1 10); do
+      ss -tlnp | grep -q ":${AI_PORT} " || break
+      sleep 1
+    done
+  fi
+
+  cd deploy
+  # 注意: docker compose down 不会删除 named volumes（数据库数据安全）
+  # 只有 docker compose down -v 才会删除卷
+  docker compose down
+  # gateway/frontend 依赖 ai-inference healthy 才会启动；ai-inference 起不来时
+  # compose 自己也会返回非零码，这里先不让 set -e 直接掐断脚本，改成走下面的诊断分支。
+  set +e
+  docker compose up -d
+  UP_STATUS=$?
+  set -e
+
+  INFERENCE_STATUS=$(docker inspect -f '{{.State.Status}}' ai-detection-inference 2>/dev/null)
+  INFERENCE_HEALTH=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ai-detection-inference 2>/dev/null)
+
+  if [ "$UP_STATUS" -ne 0 ] || [ "$INFERENCE_STATUS" != "running" ] || [ "$INFERENCE_HEALTH" = "unhealthy" ]; then
+    diagnose_inference_not_ready
+    exit 1
+  fi
 fi
 
 echo "Done!"

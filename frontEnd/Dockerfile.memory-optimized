@@ -1,5 +1,6 @@
 # 内存优化版Dockerfile
-FROM node:18-alpine AS builder
+ARG NODE_IMAGE=node:22.13-alpine
+FROM ${NODE_IMAGE} AS builder
 
 # 设置工作目录
 WORKDIR /app

@@ -1,6 +1,7 @@
 # 多阶段构建
 # 第一阶段：构建前端应用
-FROM node:18-alpine AS builder
+ARG NODE_IMAGE=node:22.13-alpine
+FROM ${NODE_IMAGE} AS builder
 
 # 设置工作目录
 WORKDIR /app
