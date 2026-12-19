@@ -27,6 +27,7 @@ import {
   Popconfirm,
   Alert,
   Switch,
+  Segmented,
 } from "antd";
 import {
   ArrowLeftOutlined,
@@ -1730,6 +1731,11 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     windowLevelMin,
     windowLevelMax,
     setManualWindowLevel,
+    isEnhanced: isWindowEnhanced, // 是否处于 ROI 融合增强显示
+    isEnhancing: isWindowEnhancing, // 全分辨率增强是否在后台计算
+    getMeasurementCanvas, // 测量用线性调窗画布（不受增强影响）
+    enhancePreset, // ROI 增强预设：标准 / 强降噪
+    setEnhancePreset,
     imageReady, // 从 hook 获取图片渲染完成状态
     resetImageReady, // 重置图片就绪状态的方法
     imageWidth: rawImageWidth, // 获取同步的图片宽度
@@ -1748,7 +1754,11 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   const windowLevelLabel = isWindowControlPendingOriginal ? '窗位: --' : `窗位: ${windowLevel}`;
   const windowControlHint = isWindowControlPendingOriginal
     ? '预览图阶段不显示真实窗宽/窗位，原图加载完成后显示'
-    : `缩放: ${Math.round(scale * 100)}%`;
+    : isWindowEnhancing
+      ? `ROI 增强计算中… 缩放: ${Math.round(scale * 100)}%`
+      : isWindowEnhanced
+        ? `ROI 增强 · 缩放: ${Math.round(scale * 100)}%`
+        : `缩放: ${Math.round(scale * 100)}%`;
   const windowToolTooltip = isWindowControlPendingOriginal
     ? '预览图加载中，原图就绪后可调整窗宽窗位'
     : '窗宽调整';
@@ -1981,7 +1991,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   };
 
   const computeRegionSnrAtPoint = (point: NormalizedSnrPoint, fieldName: string, srBUm: number) => {
-    const canvas = canvasRef.current;
+    const canvas = getMeasurementCanvas();
     if (!canvas) {
       throw new Error('图像未加载完成');
     }
@@ -2010,7 +2020,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   };
 
   const buildDoubleWireResolutionStripCanvas = (line: ImageLine) => {
-    const canvas = canvasRef.current;
+    const canvas = getMeasurementCanvas();
     if (!canvas) {
       throw new Error('图像未加载完成');
     }
@@ -3884,7 +3894,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     field: FilmInfoRegionField,
     weldJointId: string | null = null
   ) => {
-    const canvas = canvasRef.current;
+    const canvas = getMeasurementCanvas();
     if (!canvas) return;
 
     const { x: px, y: py } = calculateTrueCoordinates(rect.x, rect.y);
@@ -4950,23 +4960,22 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                   </div>
                 )}
 
-                {/* --- 1. Window Level 选框 --- */}
-                {selectionRect && (
-                  <div style={{
-                    position: 'absolute',
-                    border: '2px dashed #ff4d4f',
-                    backgroundColor: 'rgba(255, 77, 79, 0.2)',
-                    left: selectionRect.left,
-                    top: selectionRect.top,
-                    width: selectionRect.width,
-                    height: selectionRect.height,
-                    pointerEvents: 'none',
-                    zIndex: 10
-                  }} />
-                )}
-
                 {/* --- 2. 缺陷标注层 (SVG) --- */}
                 <svg style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 100 }}>
+
+                  {/* 窗宽窗位选框：线宽与虚线间隔按 1/scale 抵消外层缩放，任意缩放下屏幕上保持 2px */}
+                  {selectionRect && (
+                    <rect
+                      x={selectionRect.left}
+                      y={selectionRect.top}
+                      width={selectionRect.width}
+                      height={selectionRect.height}
+                      fill="rgba(255, 77, 79, 0.2)"
+                      stroke="#ff4d4f"
+                      strokeWidth={2 / scale}
+                      strokeDasharray={`${6 / scale} ${4 / scale}`}
+                    />
+                  )}
 
                   {/* 0. 焊缝位置层（关键点标注，来自 location_0.pt）*/}
                   {showPositioningCoords && imageReady && !isImageResetingRef.current && selectedFile?.TaskFileId === prevTaskFileIdRef.current && (
@@ -6037,6 +6046,21 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 trackStyle={{ backgroundColor: '#1890ff' }} handleStyle={{ borderColor: '#1890ff' }}
               />
             </div>
+            <Tooltip
+              getPopupContainer={() => editorContainerRef.current || document.body}
+              title="窗宽调整工具框选焊缝后生效。颗粒感重的底片可选强降噪"
+            >
+              <Segmented
+                size="small"
+                value={enhancePreset}
+                onChange={(val) => setEnhancePreset(val as 'balanced' | 'lowNoise')}
+                disabled={isWindowControlPendingOriginal}
+                options={[
+                  { label: '标准', value: 'balanced' },
+                  { label: '强降噪', value: 'lowNoise' },
+                ]}
+              />
+            </Tooltip>
             <div style={{ color: isWindowControlPendingOriginal ? '#faad14' : '#8c8c8c', fontSize: '12px', marginLeft: '8px', whiteSpace: 'nowrap' }}>
               {windowControlHint}
             </div>
