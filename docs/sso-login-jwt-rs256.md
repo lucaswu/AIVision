@@ -43,8 +43,10 @@ https://<AI_VISION_DOMAIN>/sso-login?token=<JWT>
    POST /api/v1/users/sso-login-jwt
 7. AI Vision 后端使用外部系统公钥验证 JWT
 8. 验证通过后，根据用户名查找或创建本系统用户
-9. AI Vision 返回本系统登录态
-10. 前端写入 localStorage 并跳转到 redirect 页面
+9. AI Vision 签发本系统会话 token（HS256 JWT，默认 12 小时有效），同时下发 HttpOnly 会话 Cookie
+10. 前端写入 localStorage 并跳转到 redirect 页面；之后每个请求都带 `Authorization: Bearer <会话token>`
+
+外部系统只参与第 1–4 步。外部 JWT 只在第 7 步使用一次，之后的接口鉴权全部依靠本系统签发的会话 token，与外部系统无关。
 ```
 
 ## 4. JWT 内容规范
@@ -84,7 +86,7 @@ https://<AI_VISION_DOMAIN>/sso-login?token=<JWT>
 | `aud` | 是 | `ai-vision` | JWT 接收方，AI Vision 会校验。 |
 | `sub` | 是 | `zhangsan` | 用户唯一标识，建议使用外部系统用户名或用户 ID。 |
 | `username` | 否 | `zhangsan` | 用户名。若不传，AI Vision 可使用 `sub` 作为用户名。 |
-| `role` | 否 | `INSPECTOR` | 用户角色，支持 `INSPECTOR`、`ADMIN`。普通用户建议传 `INSPECTOR`。 |
+| `role` | 否 | `INSPECTOR` | **AI Vision 忽略此字段**，传什么都不影响。见 4.3。 |
 | `redirect` | 否 | `/projects` | 登录成功后进入 AI Vision 的页面。 |
 | `iat` | 是 | `1760000000` | 签发时间，单位是秒。 |
 | `exp` | 是 | `1760000300` | 过期时间，单位是秒。建议有效期 5 分钟以内。 |
@@ -92,20 +94,11 @@ https://<AI_VISION_DOMAIN>/sso-login?token=<JWT>
 
 ### 4.3 角色约定
 
-AI Vision 当前支持：
+AI Vision 当前支持 `ADMIN`（管理员）和 `INSPECTOR`（质检员）两种角色。
 
-```text
-ADMIN
-INSPECTOR
-```
-
-建议外部系统默认传：
-
-```text
-INSPECTOR
-```
-
-如果 AI Vision 中用户已存在，建议以内置数据库中的角色为准，不自动覆盖已有用户角色。
+- 管理员只能在 AI Vision 的用户管理中指定，SSO 不能授予管理员权限。
+- JWT 中的 `role` 字段一律忽略：首次 SSO 登录自动创建的用户固定为 `INSPECTOR`。
+- 用户已存在时，以 AI Vision 数据库中的角色为准。
 
 ## 5. 密钥生成和交换
 
@@ -304,8 +297,9 @@ sso:
     audience: ${SSO_JWT_AUDIENCE:ai-vision}
     allowed-clock-skew-seconds: ${SSO_JWT_ALLOWED_CLOCK_SKEW_SECONDS:60}
     auto-create-users: ${SSO_JWT_AUTO_CREATE_USERS:true}
-    default-role: ${SSO_JWT_DEFAULT_ROLE:INSPECTOR}
 ```
+
+自动创建的 SSO 用户固定为 `INSPECTOR`，原 `default-role` 配置已删除。
 
 ### 7.3 验签逻辑
 
@@ -318,7 +312,7 @@ sso:
 5. `exp` 未过期。
 6. `iat` 不应明显晚于服务器当前时间。
 7. `sub` 或 `username` 必须存在。
-8. `role` 如果存在，必须是 AI Vision 支持的角色。
+8. `role` 不参与校验，直接忽略。
 9. `redirect` 必须是站内相对路径，不能是外部 URL。
 10. 如需防重放，`nonce` 必须未使用过，验证成功后记录为已使用。
 
@@ -329,7 +323,7 @@ sso:
 2. username 为空时使用 sub
 3. 按 username 查询 AI Vision users 表
 4. 用户存在：使用 AI Vision 数据库中的 role/status
-5. 用户不存在且允许自动创建：创建 ACTIVE 用户
+5. 用户不存在且允许自动创建：创建 ACTIVE 用户，角色固定为 INSPECTOR
 6. 用户不存在且不允许自动创建：拒绝登录
 7. 用户状态不是 ACTIVE：拒绝登录
 ```
@@ -376,7 +370,7 @@ redirect 为空或非法时，自动回退到 `/projects`。
 4. `exp` 过期时拒绝。
 5. `iss` 不匹配时拒绝。
 6. `aud` 不匹配时拒绝。
-7. `role` 非法时拒绝。
+7. JWT 中 `role=ADMIN` 时，自动创建的用户仍是 `INSPECTOR`。
 8. 已禁用用户拒绝登录。
 9. 非法 `redirect` 自动回退到 `/projects`。
 10. 如果启用 nonce 防重放，同一个 `nonce` 第二次使用时拒绝。

@@ -1,5 +1,8 @@
 package com.aivision.gateway.controller;
 
+import com.aivision.gateway.security.ForbiddenException;
+import com.aivision.gateway.security.ResourceNotFoundException;
+
 import com.aivision.gateway.model.ApiResponse;
 import com.aivision.gateway.service.UploadConfigService;
 import org.slf4j.Logger;
@@ -49,5 +52,19 @@ public class GlobalExceptionHandler {
         logger.warn("multipart 请求解析失败: {}", e.getMessage());
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(
             ApiResponse.error(HttpStatus.BAD_REQUEST.value(), "上传请求解析失败，请重试"));
+    }
+
+    /** 已登录但无权限访问/操作（项目归属校验、管理员接口） */
+    @ExceptionHandler(ForbiddenException.class)
+    public ResponseEntity<ApiResponse<Void>> handleForbidden(ForbiddenException e) {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(
+            ApiResponse.error(HttpStatus.FORBIDDEN.value(), e.getMessage()));
+    }
+
+    /** 访问校验时发现资源不存在 */
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<ApiResponse<Void>> handleNotFound(ResourceNotFoundException e) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+            ApiResponse.error(HttpStatus.NOT_FOUND.value(), e.getMessage()));
     }
 }

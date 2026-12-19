@@ -24,7 +24,6 @@ public class SsoProperties {
         private String audience = "ai-vision";
         private long allowedClockSkewSeconds = 60;
         private boolean autoCreateUsers = true;
-        private String defaultRole = "INSPECTOR";
 
         // 出站方向：用共享私钥签发 token，供已登录用户跳转到训练平台（AIVision-training）
         private String privateKey;
@@ -90,13 +89,6 @@ public class SsoProperties {
             this.autoCreateUsers = autoCreateUsers;
         }
 
-        public String getDefaultRole() {
-            return defaultRole;
-        }
-
-        public void setDefaultRole(String defaultRole) {
-            this.defaultRole = defaultRole;
-        }
 
         public String getPrivateKey() {
             return privateKey;

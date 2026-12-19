@@ -14,9 +14,11 @@ import com.aivision.gateway.model.*;
 import com.aivision.gateway.repository.ProjectRepository;
 import com.aivision.gateway.repository.UserProjectPermissionRepository;
 import com.aivision.gateway.repository.UserRepository;
+import com.aivision.gateway.security.SessionTokenService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.domain.Page;
@@ -60,28 +62,65 @@ public class UserService implements CommandLineRunner {
     @Autowired
     private SsoProperties ssoProperties;
 
+    @Autowired
+    private SessionTokenService sessionTokenService;
+
     private final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
 
+    /** deploy/sql/init_database.sql 写入的 Admin 初始哈希（与任何已知密码都不匹配，无法登录） */
+    static final String SEED_ADMIN_PASSWORD_HASH = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+    /** 旧版本每次启动都会把 Admin 重置成这个密码 */
+    static final String LEGACY_DEFAULT_PASSWORD = "password";
+    static final String ADMIN_USERNAME = "Admin";
+
+    @Value("${auth.admin.initial-password:}")
+    private String adminInitialPassword;
+
     @Override
-    public void run(String... args) throws Exception {
-        // 初始化/重置 Admin 用户密码，确保哈希匹配
-        // 这是临时解决方案，用于解决 E2E 测试登录失败的问题
+    public void run(String... args) {
         try {
-            Optional<User> adminOpt = userRepository.findByUsername("Admin");
-            if (adminOpt.isPresent()) {
-                User admin = adminOpt.get();
-                // 每次启动都重置为 known password 'password'
-                String newHash = passwordEncoder.encode("password");
-                admin.setPassword(newHash);
-                userRepository.save(admin);
-                logger.info("已重置 Admin 用户密码以确保一致性");
-            } else {
-                logger.warn("未找到 Admin 用户，跳过密码重置");
-            }
+            initializeAdminPasswordIfDefault();
         } catch (Exception e) {
-            logger.error("重置 Admin 密码失败", e);
+            logger.error("初始化 Admin 密码失败", e);
         }
     }
+
+    /**
+     * Admin 仍在使用默认密码（初始化脚本的哈希，或旧版本重置成的 password）时，初始化一次密码；
+     * 已经改过的密码永远不动。
+     *
+     * <p>初始化成 ADMIN_INITIAL_PASSWORD；没配置时使用默认密码 password。
+     */
+    void initializeAdminPasswordIfDefault() {
+        Optional<User> adminOpt = userRepository.findByUsername(ADMIN_USERNAME);
+        if (adminOpt.isEmpty()) {
+            logger.warn("未找到 {} 用户，跳过管理员密码初始化", ADMIN_USERNAME);
+            return;
+        }
+        User admin = adminOpt.get();
+        String currentHash = admin.getPassword();
+        boolean usingDefault = SEED_ADMIN_PASSWORD_HASH.equals(currentHash)
+                || (currentHash != null && passwordEncoder.matches(LEGACY_DEFAULT_PASSWORD, currentHash));
+        if (!usingDefault) {
+            return;
+        }
+
+        String configured = trimToNull(adminInitialPassword);
+        String target = configured != null ? configured : LEGACY_DEFAULT_PASSWORD;
+        if (currentHash != null && passwordEncoder.matches(target, currentHash)) {
+            return; // 已经是指定的初始密码（如测试环境固定为 password），无需重复写库
+        }
+
+        admin.setPassword(passwordEncoder.encode(target));
+        userRepository.save(admin);
+
+        if (LEGACY_DEFAULT_PASSWORD.equals(target)) {
+            logger.warn("{} 初始密码为默认密码 password，请登录后在“用户管理”中修改，或设置 ADMIN_INITIAL_PASSWORD", ADMIN_USERNAME);
+        } else {
+            logger.info("{} 默认密码已替换为 ADMIN_INITIAL_PASSWORD 指定的密码", ADMIN_USERNAME);
+        }
+    }
+
 
     /**
      * 用户登录
@@ -98,16 +137,11 @@ public class UserService implements CommandLineRunner {
             throw new IllegalArgumentException("用户不存在或密码错误");
         }
 
-        // 简单的 Token 生成 (实际生产应使用 JWT)
-        String token = UUID.randomUUID().toString();
-        
-        // TODO: Store token in Redis or Database if stateful session is needed
-
         return new UserLoginResponse(
                 user.getUserId(),
                 user.getUsername(),
                 user.getRole().name(),
-                token
+                sessionTokenService.issue(user)
         );
     }
 
@@ -135,12 +169,11 @@ public class UserService implements CommandLineRunner {
             throw new IllegalArgumentException("SSO token用户不能为空");
         }
 
-        String tokenRole = trimToNull(jwt.getClaim("role").asString());
-        User.Role role = parseRole(tokenRole != null ? tokenRole : jwtProperties.getDefaultRole());
+        // JWT 里的 role 一律忽略：自动创建的 SSO 用户固定为 INSPECTOR，管理员只能在本系统用户管理中指定
         String redirect = sanitizeRedirect(jwt.getClaim("redirect").asString());
 
         User user = userRepository.findByUsername(username)
-                .orElseGet(() -> createSsoUser(username, role, jwtProperties));
+                .orElseGet(() -> createSsoUser(username, jwtProperties));
 
         if (!User.Status.ACTIVE.equals(user.getStatus())) {
             throw new IllegalArgumentException("账号已被禁用");
@@ -150,7 +183,7 @@ public class UserService implements CommandLineRunner {
                 user.getUserId(),
                 user.getUsername(),
                 user.getRole().name(),
-                UUID.randomUUID().toString(),
+                sessionTokenService.issue(user),
                 redirect
         );
     }
@@ -392,7 +425,7 @@ public class UserService implements CommandLineRunner {
         }
     }
 
-    private User createSsoUser(String username, User.Role role, SsoProperties.Jwt jwtProperties) {
+    private User createSsoUser(String username, SsoProperties.Jwt jwtProperties) {
         if (!jwtProperties.isAutoCreateUsers()) {
             throw new IllegalArgumentException("用户不存在");
         }
@@ -401,22 +434,9 @@ public class UserService implements CommandLineRunner {
         user.setUserId(UUID.randomUUID().toString());
         user.setUsername(username);
         user.setPassword(passwordEncoder.encode(UUID.randomUUID().toString()));
-        user.setRole(role);
+        user.setRole(User.Role.INSPECTOR);
         user.setStatus(User.Status.ACTIVE);
         return userRepository.save(user);
-    }
-
-    private User.Role parseRole(String role) {
-        String normalizedRole = trimToNull(role);
-        if (normalizedRole == null) {
-            normalizedRole = User.Role.INSPECTOR.name();
-        }
-
-        try {
-            return User.Role.valueOf(normalizedRole.toUpperCase());
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("SSO token用户角色无效");
-        }
     }
 
     private String sanitizeRedirect(String redirect) {

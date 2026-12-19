@@ -32,8 +32,36 @@ export interface PaginationParams {
 // API 基础配置
 const API_BASE_URL = "";
 
-// 默认用户ID (实际应该从认证系统获取)
-export const getUserId = () => localStorage.getItem("userId") || "admin-001";
+// 当前登录用户ID，仅用于前端展示和拼接地址；后端以会话 token 识别身份，不信任这个值
+export const getUserId = () => localStorage.getItem("userId") || "";
+
+export const getSessionToken = () => localStorage.getItem("token") || "";
+
+export const isAdmin = () => localStorage.getItem("role") === "ADMIN";
+
+export const clearSession = () => {
+  localStorage.removeItem("token");
+  localStorage.removeItem("userId");
+  localStorage.removeItem("username");
+  localStorage.removeItem("role");
+};
+
+const authHeaders = (): Record<string, string> => {
+  const token = getSessionToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+};
+
+let redirectingToLogin = false;
+
+// 会话失效（401）：清除本地登录态并回到登录页
+const handleUnauthorized = () => {
+  clearSession();
+  const path = window.location.pathname;
+  if (redirectingToLogin || path === "/login" || path === "/sso-login") return;
+  redirectingToLogin = true;
+  message.error("登录已过期，请重新登录");
+  window.location.replace("/login");
+};
 
 // 通用请求函数
 async function request<T = any>(
@@ -41,15 +69,19 @@ async function request<T = any>(
   options: RequestInit = {}
 ): Promise<ApiResponse<T>> {
   try {
-    const userId = getUserId();
     const response = await fetch(`${API_BASE_URL}${url}`, {
       ...options,
       headers: {
         "Content-Type": "application/json",
-        "user-id": userId,
+        ...authHeaders(),
         ...options.headers,
       },
     });
+
+    if (response.status === 401) {
+      handleUnauthorized();
+      throw new Error("登录已过期，请重新登录");
+    }
 
     const result = await response.json();
 
@@ -96,7 +128,9 @@ async function uploadRequest(
     if (options.timeoutMs && options.timeoutMs > 0) {
       xhr.timeout = options.timeoutMs;
     }
-    xhr.setRequestHeader("user-id", getUserId());
+    Object.entries(authHeaders()).forEach(([key, value]) => {
+      xhr.setRequestHeader(key, value);
+    });
     if (options.uploadSessionId) {
       xhr.setRequestHeader("upload-session-id", options.uploadSessionId);
     }
@@ -116,6 +150,12 @@ async function uploadRequest(
 
     xhr.onload = () => {
       try {
+        if (xhr.status === 401) {
+          handleUnauthorized();
+          reject(new Error("登录已过期，请重新登录"));
+          return;
+        }
+
         const result = JSON.parse(xhr.responseText || "{}");
 
         if (xhr.status < 200 || xhr.status >= 300) {
@@ -243,7 +283,9 @@ export const fileAPI = {
 // 任务相关API
 export const taskAPI = {
   getTasks: async (projectId: string) => {
-    return request<any>("/api/v1/tasks/list", {
+    // 管理员查看项目下所有人的任务；普通用户只看自己创建的任务
+    const scope = isAdmin() ? "all" : "mine";
+    return request<any>(`/api/v1/tasks/list?scope=${scope}`, {
       headers: { "project-id": projectId },
     });
   },
@@ -376,6 +418,10 @@ export const userAPI = {
     request<any>("/api/v1/users/login", {
       method: "POST",
       body: JSON.stringify(data),
+    }),
+  logout: () =>
+    request<void>("/api/v1/users/logout", {
+      method: "POST",
     }),
   ssoJwtLogin: (data: { token: string }) =>
     request<any>("/api/v1/users/sso-login-jwt", {
@@ -597,10 +643,13 @@ export const modelStatusAPI = {
   // 用于常驻状态展示的轮询：推理服务不可达时返回 null，不弹出全局错误提示
   getSilently: async (): Promise<any | null> => {
     try {
-      const userId = getUserId();
       const response = await fetch(`${API_BASE_URL}/api/v1/models/status`, {
-        headers: { "user-id": userId },
+        headers: authHeaders(),
       });
+      if (response.status === 401) {
+        handleUnauthorized();
+        return null;
+      }
       if (!response.ok) return null;
       const result = await response.json();
       if (result.Code !== 200) return null;

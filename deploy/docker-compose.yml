@@ -75,6 +75,13 @@ services:
       - SPRING_PROFILES_ACTIVE=docker
       - SERVER_PORT=8080
 
+      # 登录态：会话 token 签名密钥（至少 32 个字符），务必在 .env 中配置，否则每次重启都要重新登录
+      - AUTH_SESSION_SECRET=${AUTH_SESSION_SECRET:-}
+      # 第三方报告系统出口 IP（逗号分隔），留空表示关闭只凭 user-id 请求头的调用方式
+      - AUTH_LEGACY_TRUSTED_IPS=${AUTH_LEGACY_TRUSTED_IPS:-}
+      # Admin 初始密码：仅在 Admin 仍是默认密码时生效一次；留空则为 password
+      - ADMIN_INITIAL_PASSWORD=${ADMIN_INITIAL_PASSWORD:-}
+
       # 存储配置：STORAGE_TYPE=local 使用本地文件系统，STORAGE_TYPE=minio 使用本地部署的 MinIO
       # 通过 .env 文件或环境变量覆盖，默认使用本地文件系统
       - STORAGE_TYPE=${STORAGE_TYPE:-local}

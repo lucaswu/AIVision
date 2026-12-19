@@ -3,7 +3,7 @@ import { Layout, Typography, Avatar, Dropdown, Space, message, Tag, Button, Tool
 import { UserOutlined, LogoutOutlined, ExportOutlined, DeploymentUnitOutlined } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
 import { userMenuItems } from "@/utils/constans";
-import { userAPI, modelStatusAPI } from "@/utils/api";
+import { userAPI, modelStatusAPI, clearSession } from "@/utils/api";
 
 const { Header } = Layout;
 const { Title, Text } = Typography;
@@ -42,11 +42,10 @@ export default function AppHeader() {
     };
   }, []);
 
-  const handleLogout = () => {
-    localStorage.removeItem("token");
-    localStorage.removeItem("userId");
-    localStorage.removeItem("username");
-    localStorage.removeItem("role");
+  const handleLogout = async () => {
+    // 清除服务端下发的会话 Cookie；失败不影响本地退出
+    await userAPI.logout().catch(() => undefined);
+    clearSession();
     message.success("已退出登录");
     navigate("/login");
   };

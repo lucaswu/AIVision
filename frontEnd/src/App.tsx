@@ -27,6 +27,14 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   return <>{children}</>;
 };
 
+// 管理员页面守卫：非管理员直接回到项目列表（后端接口同样会拒绝）
+const AdminRoute = ({ children }: { children: React.ReactNode }) => {
+  if (localStorage.getItem("role") !== "ADMIN") {
+    return <Navigate to="/projects" replace />;
+  }
+  return <>{children}</>;
+};
+
 function AppContent() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -198,15 +206,15 @@ function AppContent() {
                               />
                               <Route
                                 path="/users"
-                                element={<UserManagement />}
+                                element={<AdminRoute><UserManagement /></AdminRoute>}
                               />
                               <Route
                                 path="/users/add"
-                                element={<UserAddEdit />}
+                                element={<AdminRoute><UserAddEdit /></AdminRoute>}
                               />
                               <Route
                                 path="/users/edit/:id"
-                                element={<UserAddEdit />}
+                                element={<AdminRoute><UserAddEdit /></AdminRoute>}
                               />
                   </Routes>
                 </Content>

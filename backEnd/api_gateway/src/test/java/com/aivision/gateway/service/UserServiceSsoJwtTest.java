@@ -2,7 +2,9 @@ package com.aivision.gateway.service;
 
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
+import com.aivision.gateway.config.AuthProperties;
 import com.aivision.gateway.config.SsoProperties;
+import com.aivision.gateway.security.SessionTokenService;
 import com.aivision.gateway.model.SsoJwtLoginRequest;
 import com.aivision.gateway.model.User;
 import com.aivision.gateway.model.UserLoginResponse;
@@ -48,6 +50,8 @@ public class UserServiceSsoJwtTest {
 
     private RSAPrivateKey privateKey;
 
+    private SessionTokenService sessionTokenService;
+
     @BeforeEach
     void setUp() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
@@ -65,13 +69,16 @@ public class UserServiceSsoJwtTest {
         jwt.setAudience("ai-vision");
         jwt.setAllowedClockSkewSeconds(60);
         jwt.setAutoCreateUsers(true);
-        jwt.setDefaultRole("INSPECTOR");
 
         ReflectionTestUtils.setField(userService, "ssoProperties", properties);
+
+        sessionTokenService = new SessionTokenService(new AuthProperties());
+        sessionTokenService.init();
+        ReflectionTestUtils.setField(userService, "sessionTokenService", sessionTokenService);
     }
 
     @Test
-    void ssoJwtLogin_ShouldCreateUserAndReturnRedirect() {
+    void ssoJwtLogin_ShouldCreateInspectorEvenIfTokenClaimsAdmin() {
         when(userRepository.findByUsername("sso-user")).thenReturn(Optional.empty());
         when(userRepository.save(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -81,14 +88,17 @@ public class UserServiceSsoJwtTest {
         UserLoginResponse response = userService.ssoJwtLogin(request);
 
         assertEquals("sso-user", response.getUsername());
-        assertEquals("ADMIN", response.getRole());
+        // 管理员只能在本系统指定：JWT 里的 role=ADMIN 被忽略
+        assertEquals("INSPECTOR", response.getRole());
         assertEquals("/projects/123/files", response.getRedirect());
         assertNotNull(response.getToken());
 
         ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
         org.mockito.Mockito.verify(userRepository).save(userCaptor.capture());
         assertEquals(User.Status.ACTIVE, userCaptor.getValue().getStatus());
-        assertEquals(User.Role.ADMIN, userCaptor.getValue().getRole());
+        assertEquals(User.Role.INSPECTOR, userCaptor.getValue().getRole());
+        // 返回的是本系统会话 token，能被会话校验识别为该用户
+        assertEquals(userCaptor.getValue().getUserId(), sessionTokenService.verify(response.getToken()));
     }
 
     @Test

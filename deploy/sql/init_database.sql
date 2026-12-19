@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
 
--- Initial Admin User (Default password: password)
+-- Initial Admin User：此哈希不对应任何可用密码，网关首次启动时会按 ADMIN_INITIAL_PASSWORD 初始化（未配置则为 password）
 INSERT INTO users (user_id, username, password, role, status)
 VALUES ('admin-001', 'Admin', '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy', 'ADMIN', 'ACTIVE')
 ON CONFLICT (username) DO NOTHING;

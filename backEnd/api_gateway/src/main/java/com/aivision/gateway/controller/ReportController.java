@@ -1,5 +1,7 @@
 package com.aivision.gateway.controller;
 
+import com.aivision.gateway.security.ProjectAccessService;
+
 import com.aivision.gateway.model.*;
 import com.aivision.gateway.service.ReportService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -25,12 +27,16 @@ public class ReportController {
     @Autowired
     private ReportService reportService;
 
+    @Autowired
+    private ProjectAccessService projectAccessService;
+
     private static final DateTimeFormatter FILE_DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy_MM_dd_HH_mm");
     
     @GetMapping("/list")
     @Operation(summary = "获取报告列表")
     public ResponseEntity<ApiResponse<List<Report>>> getReports(
         @RequestHeader("project-id") String projectId) {
+        projectAccessService.checkProjectRead(projectId);
         try {
             List<Report> reports = reportService.getReportsByProject(projectId);
             return ResponseEntity.ok(ApiResponse.success("获取成功", reports));
@@ -42,6 +48,7 @@ public class ReportController {
     @GetMapping("/{reportId}/download")
     @Operation(summary = "导出/下载报告")
     public ResponseEntity<byte[]> downloadReport(@PathVariable String reportId) {
+        projectAccessService.checkReportRead(reportId);
         try {
             Report report = reportService.getReportById(reportId)
                 .orElseThrow(() -> new RuntimeException("报告不存在"));
@@ -70,6 +77,7 @@ public class ReportController {
     @Operation(summary = "获取报告详情")
     public ResponseEntity<ApiResponse<Report>> getReportDetail(
         @PathVariable String taskId) {
+        projectAccessService.checkTaskRead(taskId);
         try {
             return reportService.getReportByTaskId(taskId)
                 .map(r -> ResponseEntity.ok(ApiResponse.success("获取成功", r)))
@@ -84,6 +92,7 @@ public class ReportController {
     public ResponseEntity<ApiResponse<List<TaskFile>>> getReportFiles(
         @PathVariable String taskId,
         @RequestParam(value = "status", required = false, defaultValue = "all") String status) {
+        projectAccessService.checkTaskRead(taskId);
         try {
             List<TaskFile> files = reportService.getReportFiles(taskId, status);
             return ResponseEntity.ok(ApiResponse.success("获取成功", files));
@@ -97,6 +106,7 @@ public class ReportController {
     public ResponseEntity<ApiResponse<Void>> reviewFile(
         @PathVariable String taskFileId,
         @RequestBody Map<String, Object> body) {
+        projectAccessService.checkTaskFileWrite(taskFileId);
         try {
             String manualResult = (String) body.get("ManualResult");
             String plateQuality = (String) body.get("PlateQuality");
@@ -123,6 +133,7 @@ public class ReportController {
     @Operation(summary = "批量确认文件")
     public ResponseEntity<ApiResponse<Void>> batchConfirm(
         @RequestBody List<String> taskFileIds) {
+        projectAccessService.checkTaskFilesWrite(taskFileIds);
         try {
             reportService.batchConfirmFiles(taskFileIds);
             return ResponseEntity.ok(ApiResponse.success("批量确认成功", null));
@@ -136,6 +147,7 @@ public class ReportController {
     public ResponseEntity<ApiResponse<Void>> updateFileLocation(
         @PathVariable String taskFileId,
         @RequestBody Map<String, Object> body) {
+        projectAccessService.checkTaskFileWrite(taskFileId);
         try {
             String weldLocation = (String) body.get("WeldLocation");
             String defectPosition = (String) body.get("DefectPosition");
@@ -151,6 +163,7 @@ public class ReportController {
     public ResponseEntity<ApiResponse<Void>> updateFileOrientation(
         @PathVariable String taskFileId,
         @RequestBody Map<String, Object> body) {
+        projectAccessService.checkTaskFileWrite(taskFileId);
         try {
             Object rotationRaw = body.get("UserRotation");
             Integer userRotation = rotationRaw == null ? null : ((Number) rotationRaw).intValue();
@@ -167,6 +180,7 @@ public class ReportController {
     public ResponseEntity<ApiResponse<Void>> archiveReport(
         @PathVariable String reportId,
         @RequestParam boolean archived) {
+        projectAccessService.checkReportWrite(reportId);
         try {
             reportService.archiveReport(reportId, archived);
             return ResponseEntity.ok(ApiResponse.success(archived ? "归档成功" : "已取消归档", null));

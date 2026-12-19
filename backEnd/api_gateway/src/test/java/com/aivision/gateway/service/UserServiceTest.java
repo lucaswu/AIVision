@@ -1,6 +1,9 @@
 package com.aivision.gateway.service;
 
+import com.aivision.gateway.config.AuthProperties;
 import com.aivision.gateway.model.*;
+import com.aivision.gateway.security.SessionTokenService;
+import org.springframework.test.util.ReflectionTestUtils;
 import com.aivision.gateway.repository.ProjectRepository;
 import com.aivision.gateway.repository.UserProjectPermissionRepository;
 import com.aivision.gateway.repository.UserRepository;
@@ -34,6 +37,13 @@ public class UserServiceTest {
 
     @InjectMocks
     private UserService userService;
+
+    @BeforeEach
+    void injectSessionTokenService() {
+        SessionTokenService sessionTokenService = new SessionTokenService(new AuthProperties());
+        sessionTokenService.init();
+        ReflectionTestUtils.setField(userService, "sessionTokenService", sessionTokenService);
+    }
 
     // Reflection is needed to inject the real encoder or spy, 
     // but since the service instantiates it directly (private final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();),

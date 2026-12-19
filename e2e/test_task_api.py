@@ -1,4 +1,5 @@
 import requests
+import e2e_auth  # noqa: F401  自动登录并携带会话 token
 import json
 import time
 import os

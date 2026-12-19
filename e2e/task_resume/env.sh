@@ -34,6 +34,8 @@ start_gw() {
   docker run -d --name aiv-e2e-gw --network host -u $(id -u):$(id -g) \
     -v $JAR:/app/app.jar:ro -v $WORK/data:/app/data \
     -e SERVER_PORT=19541 \
+    -e ADMIN_INITIAL_PASSWORD=password \
+    -e AUTH_SESSION_SECRET=task-resume-e2e-session-secret-0123456789 \
     -e SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:15433/ai_detection \
     -e STORAGE_TYPE=local -e STORAGE_LOCAL_BASE_DIR=/app/data/files -e STORAGE_EXTERNAL_BASE_DIR=/app/data/files \
     -e STORAGE_RESULT_DIR=/app/data/results \

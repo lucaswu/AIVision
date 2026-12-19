@@ -81,6 +81,24 @@ default-user:
   user-id: ${DEFAULT_USER_ID:default-user}
   user-name: ${DEFAULT_USER_NAME:默认用户}
 
+# 本系统登录态：登录 / SSO 登录成功后签发会话 token，所有 /api 请求都要携带
+auth:
+  admin:
+    # Admin 仍是默认密码时，启动时初始化成这个密码（只做一次，改过的密码不会被覆盖）；
+    # 留空则使用默认密码 password
+    initial-password: ${ADMIN_INITIAL_PASSWORD:}
+  session:
+    # HS256 签名密钥，至少 32 个字符；留空则每次启动随机生成（重启后需重新登录）
+    secret: ${AUTH_SESSION_SECRET:}
+    ttl-hours: ${AUTH_SESSION_TTL_HOURS:12}
+    cookie-name: ${AUTH_SESSION_COOKIE_NAME:AIV_SESSION}
+  legacy-header:
+    # 第三方报告系统（服务器对服务器）来源 IP，逗号分隔。只有这些 IP 可以只带 user-id 请求头
+    # 调用 report-integration-api.md 列出的接口；留空表示关闭
+    trusted-ips: ${AUTH_LEGACY_TRUSTED_IPS:}
+    # 可信反向代理（IP 或 IPv4 CIDR）：只有来自这些地址的请求才采信 X-Real-IP，默认是 docker 内网和本机
+    trusted-proxies: ${AUTH_TRUSTED_PROXIES:172.16.0.0/12,127.0.0.1}
+
 # SSO JWT Configuration
 sso:
   jwt:
@@ -91,7 +109,6 @@ sso:
     audience: ${SSO_JWT_AUDIENCE:ai-vision}
     allowed-clock-skew-seconds: ${SSO_JWT_ALLOWED_CLOCK_SKEW_SECONDS:60}
     auto-create-users: ${SSO_JWT_AUTO_CREATE_USERS:true}
-    default-role: ${SSO_JWT_DEFAULT_ROLE:INSPECTOR}
     # 出站方向：签发 token 跳转到训练平台（AIVision-training），共享同一对密钥
     private-key: ${SSO_JWT_PRIVATE_KEY:}
     private-key-file: ${SSO_JWT_PRIVATE_KEY_FILE:classpath:sso_private_key.pem}

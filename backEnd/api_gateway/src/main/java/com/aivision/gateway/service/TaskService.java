@@ -481,7 +481,7 @@ public class TaskService {
     /** 任务失败详情：任务级原因 + 失败底片清单 */
     @Transactional(readOnly = true)
     public TaskFailureResponse getTaskFailure(String taskId, String projectId, String userId) {
-        Task task = taskRepository.findByTaskIdAndProjectIdAndUserId(taskId, projectId, userId)
+        Task task = findTaskForUser(taskId, projectId, userId)
             .orElseThrow(() -> new IllegalArgumentException("任务不存在或无权限访问"));
 
         List<TaskFile> taskFiles = taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId);
@@ -527,9 +527,30 @@ public class TaskService {
         return resp;
     }
 
+    /**
+     * 任务创建人本人可操作；管理员可操作任意任务。任务必须属于请求头中的项目。
+     */
+    private Optional<Task> findTaskForUser(String taskId, String projectId, String userId) {
+        Optional<Task> own = taskRepository.findByTaskIdAndProjectIdAndUserId(taskId, projectId, userId);
+        if (own.isPresent() || !isAdmin(userId)) {
+            return own;
+        }
+        return taskRepository.findById(taskId).filter(t -> projectId != null && projectId.equals(t.getProjectId()));
+    }
+
+    private boolean isAdmin(String userId) {
+        if (userId == null) return false;
+        return userRepository.findById(userId).map(u -> u.getRole() == User.Role.ADMIN).orElse(false);
+    }
+
+    private void checkTaskOperator(Task task, String projectId, String userId) {
+        if (!task.getProjectId().equals(projectId)) throw new RuntimeException("无权限操作此任务");
+        if (!task.getUserId().equals(userId) && !isAdmin(userId)) throw new RuntimeException("无权限操作此任务");
+    }
+
     private Task loadOwnedTask(String taskId, String projectId, String userId, String action) {
         Task task = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
-        if (!task.getProjectId().equals(projectId) || !task.getUserId().equals(userId)) throw new RuntimeException("无权限操作此任务");
+        checkTaskOperator(task, projectId, userId);
         if (task.getIsArchived() != null && task.getIsArchived()) throw new RuntimeException("任务已归档，无法" + action);
         return task;
     }
@@ -554,7 +575,7 @@ public class TaskService {
     @Transactional
     public void archiveTask(String taskId, String projectId, String userId, boolean archived) {
         Task task = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
-        if (!task.getProjectId().equals(projectId) || !task.getUserId().equals(userId)) throw new RuntimeException("无权限操作此任务");
+        checkTaskOperator(task, projectId, userId);
         task.setIsArchived(archived);
         taskRepository.save(task);
     }
@@ -562,6 +583,9 @@ public class TaskService {
     @Transactional
     public String duplicateTask(String taskId, String projectId, String userId) {
         Task sourceTask = taskRepository.findById(taskId).orElseThrow(() -> new RuntimeException("原任务不存在: " + taskId));
+        // 原任务必须属于当前项目，且当前用户对项目有编辑权限
+        if (!sourceTask.getProjectId().equals(projectId)) throw new RuntimeException("原任务不存在: " + taskId);
+        validateProjectAndUser(projectId, userId);
         String newTaskId = UUID.randomUUID().toString();
         Task newTask = new Task(newTaskId, projectId, userId, sourceTask.getTaskName() + " (副本)", sourceTask.getDescription(), sourceTask.getAlgorithmType(), sourceTask.getTotalFiles());
         taskRepository.save(newTask);
@@ -667,7 +691,7 @@ public class TaskService {
 
     @Transactional(readOnly = true)
     public TaskStatusResponse getTaskStatus(String taskId, String projectId, String userId) {
-        Task task = taskRepository.findByTaskIdAndProjectIdAndUserId(taskId, projectId, userId)
+        Task task = findTaskForUser(taskId, projectId, userId)
             .orElseThrow(() -> new RuntimeException("任务不存在: " + taskId));
         
         List<TaskFile> taskFiles = taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId);
@@ -769,7 +793,7 @@ public class TaskService {
 
     @Transactional
     public Task updateTask(String taskId, String projectId, String userId, TaskUpdateRequest request) {
-        Task task = taskRepository.findByTaskIdAndProjectIdAndUserId(taskId, projectId, userId).orElseThrow(() -> new IllegalArgumentException("任务不存在或无权限访问"));
+        Task task = findTaskForUser(taskId, projectId, userId).orElseThrow(() -> new IllegalArgumentException("任务不存在或无权限访问"));
         if (task.getIsArchived() != null && task.getIsArchived()) throw new IllegalArgumentException("任务已归档，不可修改");
         task.setTaskName(request.getName());
         task.setDescription(request.getDescription());
@@ -780,7 +804,7 @@ public class TaskService {
 
     @Transactional
     public boolean deleteTask(String taskId, String projectId, String userId) {
-        Task task = taskRepository.findByTaskIdAndProjectIdAndUserId(taskId, projectId, userId).orElseThrow(() -> new IllegalArgumentException("任务不存在或无权限访问"));
+        Task task = findTaskForUser(taskId, projectId, userId).orElseThrow(() -> new IllegalArgumentException("任务不存在或无权限访问"));
         if (task.getIsArchived() != null && task.getIsArchived()) throw new IllegalArgumentException("任务已归档，不可删除");
         
         // 删除磁盘上的结果文件

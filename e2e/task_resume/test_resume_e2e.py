@@ -11,6 +11,9 @@ import sys
 import time
 
 import requests
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import e2e_auth  # noqa: E402,F401  自动登录并携带会话 token
 from PIL import Image
 
 BASE = "http://127.0.0.1:19541/api/v1"
