@@ -1,13 +1,15 @@
 /**
- * 焊缝 ROI 融合增强（移植自 weld_enhancers.py 的 run_roi_hybrid_weld，参数取 PRESETS['weld_balanced']）。
+ * 焊缝 ROI 多尺度金字塔增强 (MUSICA+，移植自 weld_enhancers.py 的 run_roi_multiscale_ndt / PRESETS['defect_strong'])。
  *
  * 纯计算模块，不依赖 DOM：在 Web Worker 里运行，也可直接在单测中调用。
  * 基础算子按 OpenCV 的行为实现（BORDER_REFLECT_101 边界、INTER_AREA / INTER_LINEAR 缩放、
- * bilateralFilter 的颜色权重查表、16-bit CLAHE 的裁剪与双线性插值），使结果与 Python 版对齐。
+ * 窄条双向扫描去条纹、自适应多级金字塔高斯 DoG、4097 点对称 1D LUT 有界斜率 C^∞ 曲线、
+ * 8-bit 宽尺度零光晕对称钳制与无缝焊缝高频聚焦）。
  *
- * 处理分两段，便于窗位/窗宽微调时复用：
- *   buildHybridReconstruction —— 去颗粒、引导滤波、中尺度细节放大，得到重建图（与微调无关，可缓存）
- *   renderHybridDisplay       —— 按微调后的窗口线性映射，叠加 CLAHE 与后置去颗粒，输出 8-bit 显示数据
+ * 处理分三段，便于拖选框与滑块调参时分级缓存复用：
+ *   buildMusicaPyramid       —— 去条纹、空气/底雾估计与三级高斯金字塔（仅随 destripe / preSmooth / fixDetectorBorder 变化）
+ *   buildMusicaReconstruction —— 细节增强、焊缝聚焦与前后景定窗，得到重建图（与窗位/窗宽微调无关）
+ *   renderMusicaDisplay      —— 按微调后的窗口线性映射，输出 8-bit 显示数据
  */
 
 export interface Plane {
@@ -25,58 +27,82 @@ export interface RoiRect {
 
 export type ValueRange = [number, number];
 
-export interface HybridWeldParams {
-  bgKeep: number;
-  detailGain: number;
-  grainSuppress: number;
+export interface MusicaParams {
+  /** 微细裂纹增益 (0.5 ~ 5.0) */
+  fineGain: number;
+  /** 中尺度缺陷增益 (0.5 ~ 6.0) */
+  mediumGain: number;
+  /** 宽尺度缺陷相对于中尺度的增益比例 (0.2 ~ 1.5) */
+  broadRatio: number;
+  /** 大尺度动态压缩 (0.05 ~ 1.0) */
+  coarseKeep: number;
+  /** 噪声门控系数 (0.0 ~ 4.0) */
   noiseCoring: number;
-  denoiseSigma: number;
-  claheClip: number;
-  claheMix: number;
+  /** 弱对比非线性幂指数 (0.4 ~ 1.1) */
+  nonlinearP: number;
+  /** 扫描条纹抑制 (0.0 ~ 1.2) */
+  destripe: number;
+  /** 焊缝中心权重 (0.0 ~ 1.0) */
+  centerFocus: number;
+  /** 焊缝高频聚焦度 (0.0 ~ 1.0) */
+  weldFocus: number;
+  /** 下分位数 (%) (0.0 ~ 20.0) */
   lowPct: number;
+  /** 上分位数 (%) (80.0 ~ 100.0) */
   highPct: number;
+  /** 自动剔除黑背景 */
   excludeBg: boolean;
-  /** 引导滤波半径（Python 版固定 30，预览缓冲上按缩放比例同步缩小） */
-  guideRadius: number;
-  /** 中尺度背景分离的高斯尺度（Python 版固定 22，预览时同步缩小） */
-  midSigma: number;
-  /**
-   * 探测器边缘条修正（前端新增，Python 版无）：图像四边常有几像素宽的暗/亮条，
-   * 大尺度平滑会把它拖进图像内部，形成约 30px 宽的饱和白色光晕。
-   * 开启后滤波前先用相邻正常行/列替换边缘条，输出时再把边缘条自身的明暗差加回。
-   */
+  /** 探测器四边窄亮/暗条保护 */
   fixDetectorBorder: boolean;
 }
 
-/** PRESETS['weld_balanced']：实测锐利去颗粒预设（默认推荐）。 */
-export const WELD_BALANCED_PARAMS: HybridWeldParams = {
-  bgKeep: 0.25,
-  detailGain: 2.3,
-  grainSuppress: 1.0,
-  noiseCoring: 0.0,
-  denoiseSigma: 1.5,
-  claheClip: 6.0,
-  claheMix: 0.35,
+/** 兼容旧类型名 */
+export type HybridWeldParams = MusicaParams;
+
+/** PRESETS['defect_strong']：微弱气孔/夹渣强突出 (多尺度 MUSICA+ / 默认推荐)。 */
+export const MUSICA_DEFAULT_PARAMS: MusicaParams = {
+  fineGain: 1.35,
+  mediumGain: 2.85,
+  broadRatio: 0.76,
+  coarseKeep: 0.30,
+  noiseCoring: 2.20,
+  nonlinearP: 0.70,
+  destripe: 0.75,
+  centerFocus: 0.58,
+  weldFocus: 0.65,
   lowPct: 1.0,
   highPct: 99.0,
   excludeBg: true,
-  guideRadius: 30,
-  midSigma: 22,
   fixDetectorBorder: true,
 };
 
-/** PRESETS['weld_low_noise']：高噪底片强控噪（增强双边去颗粒、轻启门控、回调 CLAHE 斜率）。 */
-export const WELD_LOW_NOISE_PARAMS: HybridWeldParams = {
-  ...WELD_BALANCED_PARAMS,
-  grainSuppress: 1.5,
-  noiseCoring: 0.4,
-  claheClip: 4.5,
+/** 兼容旧常量名 */
+export const WELD_BALANCED_PARAMS: MusicaParams = MUSICA_DEFAULT_PARAMS;
+
+/** 强降噪预设（颗粒感极重底片）。 */
+export const MUSICA_LOW_NOISE_PARAMS: MusicaParams = {
+  fineGain: 1.05,
+  mediumGain: 2.60,
+  broadRatio: 0.76,
+  coarseKeep: 0.32,
+  noiseCoring: 3.20,
+  nonlinearP: 0.76,
+  destripe: 0.90,
+  centerFocus: 0.58,
+  weldFocus: 0.70,
+  lowPct: 1.0,
+  highPct: 99.0,
+  excludeBg: true,
+  fixDetectorBorder: true,
 };
 
-export type WeldEnhancePreset = 'balanced' | 'lowNoise';
+/** 兼容旧常量名 */
+export const WELD_LOW_NOISE_PARAMS: MusicaParams = MUSICA_LOW_NOISE_PARAMS;
 
-export function getPresetParams(preset: WeldEnhancePreset): HybridWeldParams {
-  return preset === 'lowNoise' ? WELD_LOW_NOISE_PARAMS : WELD_BALANCED_PARAMS;
+export type WeldEnhancePreset = 'balanced' | 'lowNoise' | 'custom';
+
+export function getPresetParams(preset: WeldEnhancePreset): MusicaParams {
+  return preset === 'lowNoise' ? { ...MUSICA_LOW_NOISE_PARAMS } : { ...MUSICA_DEFAULT_PARAMS };
 }
 
 /** 拖动预览时使用的降采样缓冲长边上限（与 demo_integrate.py 一致）。 */
@@ -91,11 +117,16 @@ const QUANTILE_SAMPLE_LIMIT = 2_000_000;
 
 function reflect101(i: number, n: number): number {
   if (n === 1) return 0;
-  while (i < 0 || i >= n) {
-    if (i < 0) i = -i;
-    if (i >= n) i = 2 * n - 2 - i;
+  let idx = i;
+  while (idx < 0 || idx >= n) {
+    if (idx < 0) idx = -idx;
+    if (idx >= n) idx = 2 * n - 2 - idx;
   }
-  return i;
+  return idx;
+}
+
+function clampIndex(i: number, n: number): number {
+  return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
 /** 将 ROI 裁剪到图像边界内；无效时返回 null（对应 clamp_roi）。 */
@@ -152,6 +183,22 @@ export function median(values: Float32Array): number {
   return percentileSorted(sortedSample(values), 50);
 }
 
+/** 快速从数组采样（避免对千万级像素全量排序）。 */
+function stridedAbsMedian(data: Float32Array, width: number, height: number, stepY: number, stepX: number): number {
+  const rows = Math.max(1, Math.ceil(height / stepY));
+  const cols = Math.max(1, Math.ceil(width / stepX));
+  const sample = new Float32Array(rows * cols);
+  let k = 0;
+  for (let y = 0; y < height; y += stepY) {
+    const off = y * width;
+    for (let x = 0; x < width; x += stepX) {
+      sample[k++] = Math.abs(data[off + x]);
+    }
+  }
+  sample.sort();
+  return percentileSorted(sample.subarray(0, k), 50);
+}
+
 export interface RobustBounds {
   lo: number;
   hi: number;
@@ -204,7 +251,6 @@ export function robustRoiBounds(
   const med = percentileSorted(sorted, 50);
 
   if (hi - lo < 1e-4 * span) {
-    // 极平坦 ROI：避免窗宽为零
     let mean = 0;
     for (let i = 0; i < fg.length; i += 1) mean += fg[i];
     mean /= fg.length;
@@ -270,13 +316,12 @@ export function inferValueRange(bitDepth: number, dataMin: number, dataMax: numb
 // ---------------------------------------------------------------------------
 
 interface AreaTab {
-  start: Int32Array; // 每个目标坐标在权重表中的起始位置
+  start: Int32Array;
   count: Int32Array;
   src: Int32Array;
   weight: Float32Array;
 }
 
-/** OpenCV computeResizeAreaTab：每个目标像素覆盖的源像素及其面积权重。 */
 function buildAreaTab(ssize: number, dsize: number): AreaTab {
   const scale = ssize / dsize;
   const start = new Int32Array(dsize);
@@ -315,7 +360,6 @@ export function resizeArea(plane: Plane, dw: number, dh: number): Plane {
   const xt = buildAreaTab(sw, dw);
   const yt = buildAreaTab(sh, dh);
 
-  // 水平方向
   const tmp = new Float32Array(dw * sh);
   for (let y = 0; y < sh; y += 1) {
     const rowOff = y * sw;
@@ -328,7 +372,6 @@ export function resizeArea(plane: Plane, dw: number, dh: number): Plane {
       tmp[outOff + dx] = acc;
     }
   }
-  // 垂直方向
   const out = new Float32Array(dw * dh);
   for (let dy = 0; dy < dh; dy += 1) {
     const outOff = dy * dw;
@@ -401,9 +444,10 @@ export function resizeLinear(plane: Plane, dw: number, dh: number): Plane {
 // 滤波算子
 // ---------------------------------------------------------------------------
 
-/** OpenCV getGaussianKernel（float 图像时 ksize = round(sigma*8+1)|1）。 */
-function gaussianKernel(sigma: number): Float32Array {
-  const ksize = Math.round(sigma * 8 + 1) | 1;
+function gaussianKernel(sigma: number, forcedKsize?: number): Float32Array {
+  const ksize = forcedKsize && forcedKsize > 0
+    ? (forcedKsize | 1)
+    : (Math.round(sigma * 8 + 1) | 1);
   const half = (ksize - 1) / 2;
   const kernel = new Float64Array(ksize);
   let sum = 0;
@@ -417,16 +461,16 @@ function gaussianKernel(sigma: number): Float32Array {
   return out;
 }
 
-/** 对称核可分离卷积，边界 BORDER_REFLECT_101；利用核对称性把乘法减半。 */
-function separableFilter(plane: Plane, kernel: Float32Array): Plane {
+function filter1DHorizontal(plane: Plane, kernel: Float32Array, replicate = false): Plane {
   const { data, width: w, height: h } = plane;
   const r = (kernel.length - 1) / 2;
   const k0 = kernel[r];
-
-  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
   const padded = new Float32Array(w + 2 * r);
   const xIndex = new Int32Array(w + 2 * r);
-  for (let i = 0; i < w + 2 * r; i += 1) xIndex[i] = reflect101(i - r, w);
+  for (let i = 0; i < w + 2 * r; i += 1) {
+    xIndex[i] = replicate ? clampIndex(i - r, w) : reflect101(i - r, w);
+  }
   for (let y = 0; y < h; y += 1) {
     const rowOff = y * w;
     for (let i = 0; i < w + 2 * r; i += 1) padded[i] = data[rowOff + xIndex[i]];
@@ -434,43 +478,62 @@ function separableFilter(plane: Plane, kernel: Float32Array): Plane {
       const c = x + r;
       let acc = padded[c] * k0;
       for (let k = 1; k <= r; k += 1) acc += (padded[c - k] + padded[c + k]) * kernel[r + k];
-      tmp[rowOff + x] = acc;
-    }
-  }
-
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y += 1) {
-    const outOff = y * w;
-    for (let x = 0; x < w; x += 1) out[outOff + x] = tmp[outOff + x] * k0;
-    for (let k = 1; k <= r; k += 1) {
-      const kv = kernel[r + k];
-      const upOff = reflect101(y - k, h) * w;
-      const dnOff = reflect101(y + k, h) * w;
-      for (let x = 0; x < w; x += 1) out[outOff + x] += (tmp[upOff + x] + tmp[dnOff + x]) * kv;
+      out[rowOff + x] = acc;
     }
   }
   return { data: out, width: w, height: h };
 }
 
-export function gaussianBlur(plane: Plane, sigma: number): Plane {
-  return separableFilter(plane, gaussianKernel(sigma));
+function filter1DVertical(plane: Plane, kernel: Float32Array, replicate = false): Plane {
+  const { data, width: w, height: h } = plane;
+  const r = (kernel.length - 1) / 2;
+  const k0 = kernel[r];
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    const outOff = y * w;
+    for (let x = 0; x < w; x += 1) out[outOff + x] = data[outOff + x] * k0;
+    for (let k = 1; k <= r; k += 1) {
+      const kv = kernel[r + k];
+      const uy = replicate ? clampIndex(y - k, h) : reflect101(y - k, h);
+      const dy = replicate ? clampIndex(y + k, h) : reflect101(y + k, h);
+      const upOff = uy * w;
+      const dnOff = dy * w;
+      for (let x = 0; x < w; x += 1) out[outOff + x] += (data[upOff + x] + data[dnOff + x]) * kv;
+    }
+  }
+  return { data: out, width: w, height: h };
 }
 
-/** 大核高斯模糊：sigma 较大时先降采样再模糊后双线性上采样（对应 fast_gaussian_blur）。 */
+function blur1DHorizontal(plane: Plane, ksize: number, sigma: number, replicate = false): Plane {
+  return filter1DHorizontal(plane, gaussianKernel(sigma, ksize), replicate);
+}
+
+function blur1DVertical(plane: Plane, ksize: number, sigma: number, replicate = false): Plane {
+  return filter1DVertical(plane, gaussianKernel(sigma, ksize), replicate);
+}
+
+function separableFilter(plane: Plane, kernel: Float32Array, replicate = false): Plane {
+  return filter1DVertical(filter1DHorizontal(plane, kernel, replicate), kernel, replicate);
+}
+
+export function gaussianBlur(plane: Plane, sigma: number, replicate = false): Plane {
+  return separableFilter(plane, gaussianKernel(sigma), replicate);
+}
+
+/** 自适应多级金字塔高斯模糊（对应 fast_gaussian_blur）。 */
 export function fastGaussianBlur(plane: Plane, sigma: number): Plane {
-  if (sigma <= 0.05) return plane;
+  const s = Number(sigma);
+  if (s <= 0.05) return plane;
+  if (s <= 0.3) return gaussianBlur(plane, s);
   const { width: w, height: h } = plane;
-  const minSide = Math.min(w, h);
-  let scale = 1;
-  if (sigma > 40 && minSide >= 256) scale = 4;
-  else if (sigma > 15 && minSide >= 128) scale = 2;
-
-  if (scale === 1) return gaussianBlur(plane, sigma);
-
+  const scale = Math.min(8, Math.max(1, Math.trunc(s / 2.5)));
+  if (scale === 1 || Math.min(w, h) < scale * 16) {
+    return gaussianBlur(plane, s);
+  }
   const sw = Math.max(8, Math.floor(w / scale));
   const sh = Math.max(8, Math.floor(h / scale));
   const small = resizeArea(plane, sw, sh);
-  const blurred = gaussianBlur(small, sigma / scale);
+  const blurred = gaussianBlur(small, s / scale);
   return resizeLinear(blurred, w, h);
 }
 
@@ -512,146 +575,6 @@ export function boxFilter(plane: Plane, radius: number): Plane {
   return { data: out, width: w, height: h };
 }
 
-/** 快速保边引导滤波（对应 fast_guided_filter）。 */
-export function fastGuidedFilter(
-  guide: Plane,
-  src: Plane,
-  radius: number,
-  eps: number,
-  subsample: number,
-): Plane {
-  const r = Math.max(2, Math.trunc(radius));
-  const { width: w, height: h } = guide;
-  const sub = r >= 12 && Math.min(w, h) >= 128 ? Math.max(1, Math.trunc(subsample)) : 1;
-
-  let I = guide;
-  let p = src;
-  let rs = r;
-  if (sub > 1) {
-    const sw = Math.max(8, Math.floor(w / sub));
-    const sh = Math.max(8, Math.floor(h / sub));
-    I = resizeArea(guide, sw, sh);
-    p = guide === src ? I : resizeArea(src, sw, sh);
-    rs = Math.max(1, Math.floor(r / sub));
-  }
-
-  const n = I.data.length;
-  const II = new Float32Array(n);
-  const Ip = new Float32Array(n);
-  for (let i = 0; i < n; i += 1) {
-    II[i] = I.data[i] * I.data[i];
-    Ip[i] = I.data[i] * p.data[i];
-  }
-  const meanI = boxFilter(I, rs).data;
-  const meanP = p === I ? meanI : boxFilter(p, rs).data;
-  const meanII = boxFilter({ data: II, width: I.width, height: I.height }, rs).data;
-  const meanIp = boxFilter({ data: Ip, width: I.width, height: I.height }, rs).data;
-
-  const epsSafe = Math.max(1e-6, eps);
-  const a = new Float32Array(n);
-  const b = new Float32Array(n);
-  for (let i = 0; i < n; i += 1) {
-    const varI = Math.max(0, meanII[i] - meanI[i] * meanI[i]);
-    const covIp = meanIp[i] - meanI[i] * meanP[i];
-    a[i] = covIp / (varI + epsSafe);
-    b[i] = meanP[i] - a[i] * meanI[i];
-  }
-  let meanA = boxFilter({ data: a, width: I.width, height: I.height }, rs);
-  let meanB = boxFilter({ data: b, width: I.width, height: I.height }, rs);
-  if (sub > 1) {
-    meanA = resizeLinear(meanA, w, h);
-    meanB = resizeLinear(meanB, w, h);
-  }
-
-  const out = new Float32Array(w * h);
-  for (let i = 0; i < w * h; i += 1) out[i] = meanA.data[i] * guide.data[i] + meanB.data[i];
-  return { data: out, width: w, height: h };
-}
-
-/** 双边滤波（float32），复刻 OpenCV bilateralFilter_32f 的颜色权重查表与圆形邻域。 */
-export function bilateralFilter(plane: Plane, d: number, sigmaColor: number, sigmaSpace: number): Plane {
-  const { data, width: w, height: h } = plane;
-  const sc = sigmaColor <= 0 ? 1 : sigmaColor;
-  const ss = sigmaSpace <= 0 ? 1 : sigmaSpace;
-  const colorCoeff = -0.5 / (sc * sc);
-  const spaceCoeff = -0.5 / (ss * ss);
-  const radius = Math.max(1, d <= 0 ? Math.round(ss * 1.5) : Math.trunc(d / 2));
-
-  let minVal = Infinity;
-  let maxVal = -Infinity;
-  for (let i = 0; i < data.length; i += 1) {
-    const v = data[i];
-    if (v < minVal) minVal = v;
-    if (v > maxVal) maxVal = v;
-  }
-  if (Math.abs(minVal - maxVal) < 1.1920929e-7) {
-    return { data: Float32Array.from(data), width: w, height: h };
-  }
-
-  const pw = w + 2 * radius;
-  const ph = h + 2 * radius;
-  const padded = new Float32Array(pw * ph);
-  const xIndex = new Int32Array(pw);
-  for (let i = 0; i < pw; i += 1) xIndex[i] = reflect101(i - radius, w);
-  for (let py = 0; py < ph; py += 1) {
-    const srcOff = reflect101(py - radius, h) * w;
-    const dstOff = py * pw;
-    for (let px = 0; px < pw; px += 1) padded[dstOff + px] = data[srcOff + xIndex[px]];
-  }
-
-  const numBins = 1 << 12;
-  const scaleIndex = numBins / (maxVal - minVal);
-  const expLut = new Float32Array(numBins + 2);
-  let lastExp = 1;
-  for (let i = 0; i < numBins + 2; i += 1) {
-    if (lastExp > 0) {
-      const val = i / scaleIndex;
-      expLut[i] = Math.exp(val * val * colorCoeff);
-      lastExp = expLut[i];
-    } else {
-      expLut[i] = 0;
-    }
-  }
-
-  const offsets: number[] = [];
-  const spaceWeights: number[] = [];
-  for (let i = -radius; i <= radius; i += 1) {
-    for (let j = -radius; j <= radius; j += 1) {
-      const r = Math.sqrt(i * i + j * j);
-      if (r > radius) continue;
-      offsets.push(i * pw + j);
-      spaceWeights.push(Math.exp(r * r * spaceCoeff));
-    }
-  }
-  const ofs = Int32Array.from(offsets);
-  const sw = Float32Array.from(spaceWeights);
-  const taps = ofs.length;
-
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y += 1) {
-    const centerRow = (y + radius) * pw + radius;
-    const outOff = y * w;
-    for (let x = 0; x < w; x += 1) {
-      const c = centerRow + x;
-      const val0 = padded[c];
-      let sum = 0;
-      let wsum = 0;
-      for (let k = 0; k < taps; k += 1) {
-        const val = padded[c + ofs[k]];
-        let alpha = Math.abs(val - val0) * scaleIndex;
-        const idx = alpha | 0; // alpha ∈ [0, numBins]，取整等价于 floor
-        alpha -= idx;
-        const e0 = expLut[idx];
-        const wgt = sw[k] * (e0 + alpha * (expLut[idx + 1] - e0));
-        sum += val * wgt;
-        wsum += wgt;
-      }
-      out[outOff + x] = sum / wsum;
-    }
-  }
-  return { data: out, width: w, height: h };
-}
-
 /** 高通残差 + MAD 估计 ROI 噪声标准差（对应 estimate_noise_mad，Laplacian ksize=3）。 */
 export function estimateNoiseMad(roiNorm: Plane): number {
   const { width: w, height: h } = roiNorm;
@@ -680,7 +603,6 @@ export function estimateNoiseMad(roiNorm: Plane): number {
     for (let x = 0; x < pw; x += 1) {
       const l = reflect101(x - 1, pw);
       const r = reflect101(x + 1, pw);
-      // OpenCV Laplacian ksize=3 核：[[2,0,2],[0,-8,0],[2,0,2]]
       lap[row + x] = 2 * (src[up + l] + src[up + r] + src[dn + l] + src[dn + r]) - 8 * src[row + x];
     }
   }
@@ -692,114 +614,13 @@ export function estimateNoiseMad(roiNorm: Plane): number {
   return Math.max(1e-4, sigma);
 }
 
-/**
- * 16-bit CLAHE（对应 apply_clahe_16bit）：复刻 OpenCV CLAHE 的
- * 补边分块、直方图裁剪与重分配、分块 LUT 双线性插值。
- */
-export function clahe16(src01: Plane, clipLimit: number, tileGrid: number): Float32Array {
-  const { width: w, height: h } = src01;
-  const tiles = Math.max(2, Math.trunc(tileGrid));
-  const clip = Math.max(0.2, clipLimit);
-  const histSize = 65536;
-
-  const u16 = new Uint16Array(w * h);
-  for (let i = 0; i < u16.length; i += 1) {
-    const v = src01.data[i] * 65535;
-    u16[i] = v <= 0 ? 0 : v >= 65535 ? 65535 : Math.trunc(v);
-  }
-
-  let lutSrc = u16;
-  let extW = w;
-  let extH = h;
-  if (w % tiles !== 0 || h % tiles !== 0) {
-    extW = w + (tiles - (w % tiles));
-    extH = h + (tiles - (h % tiles));
-    lutSrc = new Uint16Array(extW * extH);
-    for (let y = 0; y < extH; y += 1) {
-      const sy = reflect101(y, h) * w;
-      for (let x = 0; x < extW; x += 1) lutSrc[y * extW + x] = u16[sy + reflect101(x, w)];
-    }
-  }
-  const tileW = extW / tiles;
-  const tileH = extH / tiles;
-  const tileArea = tileW * tileH;
-  const lutScale = (histSize - 1) / tileArea;
-  const clipCount = Math.max(1, Math.trunc((clip * tileArea) / histSize));
-
-  const luts = new Uint16Array(tiles * tiles * histSize);
-  const hist = new Int32Array(histSize);
-  for (let ty = 0; ty < tiles; ty += 1) {
-    for (let tx = 0; tx < tiles; tx += 1) {
-      hist.fill(0);
-      for (let y = ty * tileH; y < (ty + 1) * tileH; y += 1) {
-        const row = y * extW;
-        for (let x = tx * tileW; x < (tx + 1) * tileW; x += 1) hist[lutSrc[row + x]] += 1;
-      }
-
-      let clipped = 0;
-      for (let i = 0; i < histSize; i += 1) {
-        if (hist[i] > clipCount) {
-          clipped += hist[i] - clipCount;
-          hist[i] = clipCount;
-        }
-      }
-      const redistBatch = Math.trunc(clipped / histSize);
-      let residual = clipped - redistBatch * histSize;
-      for (let i = 0; i < histSize; i += 1) hist[i] += redistBatch;
-      if (residual !== 0) {
-        const residualStep = Math.max(Math.trunc(histSize / residual), 1);
-        for (let i = 0; i < histSize && residual > 0; i += residualStep, residual -= 1) hist[i] += 1;
-      }
-
-      const lutOff = (ty * tiles + tx) * histSize;
-      let sum = 0;
-      for (let i = 0; i < histSize; i += 1) {
-        sum += hist[i];
-        const v = Math.round(sum * lutScale);
-        luts[lutOff + i] = v > 65535 ? 65535 : v;
-      }
-    }
-  }
-
-  const invTw = 1 / tileW;
-  const invTh = 1 / tileH;
-  const tx1 = new Int32Array(w);
-  const tx2 = new Int32Array(w);
-  const xa = new Float32Array(w);
-  for (let x = 0; x < w; x += 1) {
-    const txf = x * invTw - 0.5;
-    const t1 = Math.floor(txf);
-    xa[x] = txf - t1;
-    tx1[x] = Math.max(t1, 0) * histSize;
-    tx2[x] = Math.min(t1 + 1, tiles - 1) * histSize;
-  }
-
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y += 1) {
-    const tyf = y * invTh - 0.5;
-    const t1 = Math.floor(tyf);
-    const ya = tyf - t1;
-    const ya1 = 1 - ya;
-    const row1 = Math.max(t1, 0) * tiles * histSize;
-    const row2 = Math.min(t1 + 1, tiles - 1) * tiles * histSize;
-    const off = y * w;
-    for (let x = 0; x < w; x += 1) {
-      const v = u16[off + x];
-      const a = xa[x];
-      const a1 = 1 - a;
-      const res =
-        (luts[row1 + tx1[x] + v] * a1 + luts[row1 + tx2[x] + v] * a) * ya1 +
-        (luts[row2 + tx1[x] + v] * a1 + luts[row2 + tx2[x] + v] * a) * ya;
-      const r = Math.round(res);
-      out[off + x] = (r > 65535 ? 65535 : r) / 65535;
-    }
-  }
-  return out;
-}
+// ---------------------------------------------------------------------------
+// 探测器边缘条保护 + 双向扫描条纹抑制
+// ---------------------------------------------------------------------------
 
 const BORDER_MAX_WIDTH = 16;
 const BORDER_REF_DEPTH = 32;
-const BORDER_THRESHOLD = 0.02; // 归一化灰度，约为满量程的 2%
+const BORDER_THRESHOLD = 0.02;
 
 /**
  * 检测四边的探测器边缘条：从外向内看最多 16 行/列，整行(列)均值与 16~32 深度处的参考均值
@@ -848,15 +669,1100 @@ export function fillDetectorBorder(plane: Plane): Plane | null {
   return { data: out, width: w, height: h };
 }
 
+/**
+ * 窄条双向扫描条纹抑制（对应 weld_enhancers.py 的 suppress_scanner_streaks）。
+ * 先压缩正交低频轴，再以 1D 高斯 + Huber 限幅剥离水平细亮线与纵向暗电流列带。
+ */
+export function suppressScannerStreaks(norm: Plane, strength = 0.75): Plane {
+  const s = Number(strength);
+  if (s <= 0.01) return norm;
+  const { width: w, height: h } = norm;
+  if (h < 32 || w < 64) return norm;
+
+  // 1) 水平 CCD 扫描线：先沿 X 压缩到窄条图（保留 100% Y 分辨率）
+  const nCols = Math.max(8, Math.min(20, Math.trunc(w / 220)));
+  const midCols = Math.min(w, nCols * 4);
+  const stripX = resizeArea(norm, midCols, h);
+  const vBlur = blur1DVertical(stripX, 15, 3.2);
+  const hpY = new Float32Array(stripX.data.length);
+  for (let i = 0; i < hpY.length; i += 1) hpY[i] = stripX.data[i] - vBlur.data[i];
+  const madY = stridedAbsMedian(hpY, midCols, h, 4, 2);
+  const clipY = Math.max(0.0015, 2.6 * 1.4826 * madY);
+  for (let i = 0; i < hpY.length; i += 1) {
+    const v = hpY[i];
+    hpY[i] = v < -clipY ? -clipY : v > clipY ? clipY : v;
+  }
+  const coarseH = resizeArea({ data: hpY, width: midCols, height: h }, nCols, h);
+  const streakH = resizeLinear(coarseH, w, h);
+
+  const outData = new Float32Array(w * h);
+  for (let i = 0; i < outData.length; i += 1) {
+    outData[i] = norm.data[i] - s * streakH.data[i];
+  }
+  const outPlane: Plane = { data: outData, width: w, height: h };
+
+  // 2) 纵向暗电流列带：先沿 Y 压缩到横条图（保留 100% X 分辨率）
+  if (h >= 64 && w >= 64) {
+    const nRows = Math.max(6, Math.min(14, Math.trunc(h / 220)));
+    const midRows = Math.min(h, nRows * 4);
+    const stripY = resizeArea(outPlane, w, midRows);
+    const hBlur = blur1DHorizontal(stripY, 15, 3.2);
+    const hpX = new Float32Array(stripY.data.length);
+    for (let i = 0; i < hpX.length; i += 1) hpX[i] = stripY.data[i] - hBlur.data[i];
+    const madX = stridedAbsMedian(hpX, w, midRows, 2, 8);
+    const clipX = Math.max(0.0012, 2.0 * 1.4826 * madX);
+    for (let i = 0; i < hpX.length; i += 1) {
+      const v = hpX[i];
+      hpX[i] = v < -clipX ? -clipX : v > clipX ? clipX : v;
+    }
+    const coarseV = resizeArea({ data: hpX, width: w, height: midRows }, w, nRows);
+    const streakV = resizeLinear(coarseV, w, h);
+    const vWeight = 0.75 * Math.min(1.2, s);
+    for (let i = 0; i < outData.length; i += 1) {
+      const v = outData[i] - vWeight * streakV.data[i];
+      outData[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+  } else {
+    for (let i = 0; i < outData.length; i += 1) {
+      const v = outData[i];
+      outData[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+  }
+
+  return outPlane;
+}
+
 // ---------------------------------------------------------------------------
-// 融合增强主流程
+// 底雾/空气背景识别、前景中心加权定窗与自动焊缝定位
 // ---------------------------------------------------------------------------
 
-/** 与微调无关的中间结果，可缓存后反复用于 renderHybridDisplay。 */
-export interface HybridReconstruction {
+function computeOtsuThresholdU8(hist: Float64Array, total: number): number {
+  let sumAll = 0;
+  for (let i = 0; i < 256; i += 1) sumAll += i * hist[i];
+  let sumBg = 0;
+  let wBg = 0;
+  let bestVar = -1;
+  let bestT = 0;
+  for (let t = 0; t < 256; t += 1) {
+    wBg += hist[t];
+    if (wBg === 0) continue;
+    const wFg = total - wBg;
+    if (wFg === 0) break;
+    sumBg += t * hist[t];
+    const mBg = sumBg / wBg;
+    const mFg = (sumAll - sumBg) / wFg;
+    const between = wBg * wFg * (mBg - mFg) * (mBg - mFg);
+    if (between > bestVar) {
+      bestVar = between;
+      bestT = t;
+    }
+  }
+  return bestT;
+}
+
+/** 对应 estimate_film_air_and_fog：快速降采样直方图估计胶片底雾 fog 与管外黑空气上界 airThresh。 */
+export function estimateFilmAirAndFog(
+  img: Plane,
+  valueRange: ValueRange,
+): { fog: number; airThresh: number } {
+  const [vmin, vmax] = valueRange;
+  const span = Math.max(1e-6, vmax - vmin);
+  const { data, width: w, height: h } = img;
+  const step = Math.max(1, Math.trunc(Math.min(h, w) / 180));
+  const rows = Math.max(1, Math.ceil(h / step));
+  const cols = Math.max(1, Math.ceil(w / step));
+  const sub = new Float32Array(rows * cols);
+  let k = 0;
+  for (let y = 0; y < h; y += step) {
+    const off = y * w;
+    for (let x = 0; x < w; x += step) {
+      sub[k++] = data[off + x];
+    }
+  }
+  const vals = sub.subarray(0, k);
+  if (vals.length === 0) return { fog: vmin, airThresh: vmin + 0.04 * span };
+
+  const sorted = Float32Array.from(vals).sort();
+  const fog = percentileSorted(sorted, 0.5);
+
+  const hist = new Float64Array(256);
+  for (let i = 0; i < vals.length; i += 1) {
+    const bin = Math.max(0, Math.min(255, Math.trunc(((vals[i] - vmin) / span) * 255)));
+    hist[bin] += 1;
+  }
+
+  let darkSum = 0;
+  for (let b = 0; b < 32; b += 1) darkSum += hist[b];
+  const darkFrac = darkSum / Math.max(1, vals.length);
+
+  let airThresh: number;
+  if (darkFrac >= 0.04) {
+    const shist = new Float64Array(256);
+    for (let b = 0; b < 256; b += 1) {
+      const l = b > 0 ? hist[b - 1] : 0;
+      const r = b < 255 ? hist[b + 1] : 0;
+      shist[b] = 0.2 * l + 0.6 * hist[b] + 0.2 * r;
+    }
+    let darkPeak = 0;
+    for (let b = 1; b < 24; b += 1) {
+      if (shist[b] > shist[darkPeak]) darkPeak = b;
+    }
+    const peakH = shist[darkPeak];
+    const otsuT = computeOtsuThresholdU8(hist, vals.length);
+    const hiBin = Math.max(darkPeak + 4, Math.min(otsuT, 84));
+    let footBin: number | null = null;
+    for (let b = darkPeak + 1; b <= hiBin; b += 1) {
+      if (shist[b] <= 0.10 * peakH && shist[b] <= shist[b - 1]) {
+        let cur = b;
+        while (cur + 1 <= hiBin && shist[cur + 1] <= shist[cur]) cur += 1;
+        footBin = cur;
+        break;
+      }
+    }
+    if (footBin === null) {
+      let minIdx = darkPeak + 2;
+      for (let b = minIdx + 1; b <= hiBin; b += 1) {
+        if (shist[b] < shist[minIdx]) minIdx = b;
+      }
+      footBin = Math.min(255, minIdx);
+    }
+    airThresh = vmin + (footBin / 255) * span;
+  } else {
+    airThresh = vmin + 0.04 * span;
+  }
+
+  return { fog, airThresh };
+}
+
+interface SubGrid {
+  data: Float32Array;
   width: number;
   height: number;
-  roi: RoiRect | null;
+}
+
+function sampleRoiSubGrid(plane: Plane, roi: RoiRect | null, step: number): SubGrid {
+  const r = roi ?? { x: 0, y: 0, w: plane.width, h: plane.height };
+  const sw = Math.max(1, Math.ceil(r.w / step));
+  const sh = Math.max(1, Math.ceil(r.h / step));
+  const out = new Float32Array(sw * sh);
+  let idx = 0;
+  for (let sy = 0; sy < sh; sy += 1) {
+    const rowOff = (r.y + sy * step) * plane.width + r.x;
+    for (let sx = 0; sx < sw; sx += 1) {
+      out[idx++] = plane.data[rowOff + sx * step];
+    }
+  }
+  return { data: out, width: sw, height: sh };
+}
+
+/** 构造带 ROI 中心核心区保护的前景掩膜（对应 _build_roi_fg_mask）。 */
+function buildRoiFgMask(
+  sub: SubGrid,
+  hasRoi: boolean,
+  airThr: number,
+  valueRange: ValueRange,
+  excludeBg: boolean,
+): Uint8Array {
+  const n = sub.data.length;
+  const mask = new Uint8Array(n);
+  if (!excludeBg) {
+    mask.fill(1);
+    return mask;
+  }
+  const [vmin, vmax] = valueRange;
+  const span = Math.max(1e-6, vmax - vmin);
+  let effAir = airThr;
+  const { width: sw, height: sh } = sub;
+
+  if (hasRoi && Math.min(sh, sw) >= 8) {
+    const y0 = Math.floor(sh / 4);
+    const y1 = sh - y0;
+    const x0 = Math.floor(sw / 4);
+    const x1 = sw - x0;
+    const core = new Float32Array(Math.max(0, (y1 - y0) * (x1 - x0)));
+    let cIdx = 0;
+    for (let y = y0; y < y1; y += 1) {
+      const off = y * sw;
+      for (let x = x0; x < x1; x += 1) core[cIdx++] = sub.data[off + x];
+    }
+    if (core.length > 0) {
+      core.sort();
+      const coreMed = percentileSorted(core, 50);
+      if (coreMed > vmin + 0.05 * span) {
+        const coreP12 = percentileSorted(core, 12);
+        effAir = Math.min(effAir, Math.max(vmin + 0.03 * span, 0.75 * coreP12));
+      }
+    }
+  }
+
+  const hiCut = vmax - 0.003 * span;
+  const minKeep = Math.max(16, Math.floor(0.15 * n));
+  let kept = 0;
+  for (let i = 0; i < n; i += 1) {
+    const v = sub.data[i];
+    if (v > effAir && v < hiCut) {
+      mask[i] = 1;
+      kept += 1;
+    }
+  }
+
+  if (kept < minKeep) {
+    const fallbackThr = vmin + 0.03 * span;
+    kept = 0;
+    for (let i = 0; i < n; i += 1) {
+      const ok = sub.data[i] > fallbackThr ? 1 : 0;
+      mask[i] = ok;
+      kept += ok;
+    }
+    if (kept < minKeep) mask.fill(1);
+  }
+  return mask;
+}
+
+/** 在前景掩膜与中心高斯权重下用 2048 桶直方图快速计算分位数（对应 _weighted_masked_percentiles）。 */
+function weightedMaskedPercentiles(
+  sub: SubGrid,
+  fgMask: Uint8Array,
+  centerFocus: number,
+  pcts: number[],
+): { quantiles: number[]; mean: number; std: number; fgRatio: number } {
+  const { data, width: sw, height: sh } = sub;
+  const n = data.length;
+  if (n === 0) return { quantiles: pcts.map(() => 0), mean: 0, std: 0, fgRatio: 1 };
+
+  let fgCount = 0;
+  for (let i = 0; i < n; i += 1) fgCount += fgMask[i];
+  const useAll = fgCount === 0;
+  const fgRatio = fgCount / Math.max(1, n);
+
+  const useWeight = !useAll && centerFocus > 0.01 && sh >= 4 && sw >= 4;
+  const cf = Math.min(1, Math.max(0, centerFocus));
+
+  const xW = useWeight ? new Float32Array(sw) : null;
+  const yW = useWeight ? new Float32Array(sh) : null;
+  if (useWeight && xW && yW) {
+    for (let x = 0; x < sw; x += 1) {
+      const xx = -1 + (2 * x) / (sw - 1);
+      xW[x] = Math.exp(-1.8 * xx * xx);
+    }
+    for (let y = 0; y < sh; y += 1) {
+      const yy = -1 + (2 * y) / (sh - 1);
+      yW[y] = Math.exp(-1.8 * yy * yy);
+    }
+  }
+
+  let v0 = Infinity;
+  let v1 = -Infinity;
+  let wSum = 0;
+  let weightedSum = 0;
+  for (let y = 0; y < sh; y += 1) {
+    const off = y * sw;
+    const wy = yW ? yW[y] : 1;
+    for (let x = 0; x < sw; x += 1) {
+      const i = off + x;
+      if (!useAll && !fgMask[i]) continue;
+      const v = data[i];
+      const wgt = useWeight && xW ? (1 - cf) + cf * xW[x] * wy : 1;
+      if (v < v0) v0 = v;
+      if (v > v1) v1 = v;
+      wSum += wgt;
+      weightedSum += v * wgt;
+    }
+  }
+
+  if (wSum <= 1e-12 || !Number.isFinite(v0)) {
+    return { quantiles: pcts.map(() => 0), mean: 0, std: 0, fgRatio };
+  }
+  const mean = weightedSum / wSum;
+  if (v1 - v0 < 1e-7) {
+    return { quantiles: pcts.map(() => v0), mean, std: 0, fgRatio };
+  }
+
+  const nbins = 2048;
+  const scale = (nbins - 1) / (v1 - v0);
+  const hist = new Float64Array(nbins);
+  let varSum = 0;
+  for (let y = 0; y < sh; y += 1) {
+    const off = y * sw;
+    const wy = yW ? yW[y] : 1;
+    for (let x = 0; x < sw; x += 1) {
+      const i = off + x;
+      if (!useAll && !fgMask[i]) continue;
+      const v = data[i];
+      const wgt = useWeight && xW ? (1 - cf) + cf * xW[x] * wy : 1;
+      const bin = Math.max(0, Math.min(nbins - 1, Math.trunc((v - v0) * scale)));
+      hist[bin] += wgt;
+      const d = v - mean;
+      varSum += wgt * d * d;
+    }
+  }
+  const std = Math.sqrt(varSum / wSum);
+
+  const cdf = new Float64Array(nbins);
+  let acc = 0;
+  for (let b = 0; b < nbins; b += 1) {
+    acc += hist[b];
+    cdf[b] = acc / wSum;
+  }
+
+  const quantiles = pcts.map((q) => {
+    const target = q / 100;
+    let lo = 0;
+    let hi = nbins - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cdf[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return v0 + (lo / (nbins - 1)) * (v1 - v0);
+  });
+
+  return { quantiles, mean, std, fgRatio };
+}
+
+/** 前景掩膜 + 中心高斯加权分位数调窗统计（对应 smart_weld_roi_bounds）。 */
+export function smartWeldRoiBounds(
+  img: Plane,
+  roi: RoiRect | null,
+  lowPct = 1.0,
+  highPct = 99.0,
+  excludeDarkBg = true,
+  centerFocus = 0.58,
+  valueRange: ValueRange = [0, 65535],
+  airThresh?: number,
+): RobustBounds & { mean: number; std: number } {
+  const [vmin, vmax] = valueRange;
+  const span = Math.max(1e-6, vmax - vmin);
+  const clamped = clampRoi(img.width, img.height, roi);
+  const rw = clamped ? clamped.w : img.width;
+  const rh = clamped ? clamped.h : img.height;
+  if (rw === 0 || rh === 0) {
+    return { lo: vmin, hi: vmax, median: vmin, fgRatio: 1, mean: vmin, std: 0 };
+  }
+
+  const step = Math.max(1, Math.trunc(Math.min(rh, rw) / 256));
+  const sub = sampleRoiSubGrid(img, clamped, step);
+  const effAir = excludeDarkBg
+    ? (airThresh !== undefined ? airThresh : estimateFilmAirAndFog(img, valueRange).airThresh)
+    : vmin;
+  const fgMask = buildRoiFgMask(sub, clamped !== null, effAir, valueRange, excludeDarkBg);
+  const cf = clamped !== null ? Math.min(1, Math.max(0, centerFocus)) : 0;
+  const loP = Math.min(49, Math.max(0, lowPct));
+  const hiP = Math.min(100, Math.max(51, highPct));
+
+  const res = weightedMaskedPercentiles(sub, fgMask, cf, [loP, hiP, 50]);
+  let [lo, hi, med] = res.quantiles;
+  if (hi - lo < 1e-4 * span) {
+    const center = 0.5 * (lo + hi);
+    const half = Math.max(1e-3 * span, res.std, span > 10 ? 1 : 0.01);
+    lo = center - half;
+    hi = center + half;
+  }
+  return { lo, hi, median: med, fgRatio: res.fgRatio, mean: res.mean, std: res.std };
+}
+
+// ---------------------------------------------------------------------------
+// 1D LUT 有界斜率 C^∞ MUSICA 映射 & 8-bit 零光晕对称钳制
+// ---------------------------------------------------------------------------
+
+/**
+ * 4097 点对称 1D LUT 有界斜率 C^∞ MUSICA 增强（对应 _lut_musica_power）。
+ * f(x) = x * ((ref^2 + tau^2) / (x^2 + tau^2))^((1 - p) / 2)
+ */
+export function lutMusicaPower(band: Float32Array, ref: number, pExp: number, tau: number): Float32Array {
+  if (Math.abs(pExp - 1) <= 1e-3) return band;
+
+  let sampledMax = 0;
+  for (let i = 0; i < band.length; i += 64) {
+    const av = Math.abs(band[i]);
+    if (av > sampledMax) sampledMax = av;
+  }
+  const maxV = Math.max(ref * 4.5, sampledMax * 1.2, 1e-3);
+  const halfN = 2048;
+  const lutLen = 2 * halfN + 1;
+  const lut = new Float32Array(lutLen);
+  const tau2 = tau * tau;
+  const ref2 = ref * ref + tau2;
+  const exp = 0.5 * (1 - pExp);
+
+  for (let i = 0; i < lutLen; i += 1) {
+    const x = ((i - halfN) / halfN) * maxV;
+    lut[i] = x * Math.pow(ref2 / (x * x + tau2), exp);
+  }
+
+  const scale = halfN / maxV;
+  const bias = halfN + 0.5;
+  const out = new Float32Array(band.length);
+  for (let i = 0; i < band.length; i += 1) {
+    const idx = Math.trunc(band[i] * scale + bias);
+    out[i] = lut[idx < 0 ? 0 : idx >= lutLen ? lutLen - 1 : idx];
+  }
+  return out;
+}
+
+/** 3x3 最大值膨胀，边界 BORDER_REPLICATE。 */
+function dilate3x3(plane: Plane): Plane {
+  const { data, width: w, height: h } = plane;
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    const y0 = y > 0 ? y - 1 : 0;
+    const y2 = y + 1 < h ? y + 1 : h - 1;
+    const r0 = y0 * w;
+    const r1 = y * w;
+    const r2 = y2 * w;
+    for (let x = 0; x < w; x += 1) {
+      const x0 = x > 0 ? x - 1 : 0;
+      const x2 = x + 1 < w ? x + 1 : w - 1;
+      let m = data[r1 + x];
+      if (data[r0 + x0] > m) m = data[r0 + x0];
+      if (data[r0 + x] > m) m = data[r0 + x];
+      if (data[r0 + x2] > m) m = data[r0 + x2];
+      if (data[r1 + x0] > m) m = data[r1 + x0];
+      if (data[r1 + x2] > m) m = data[r1 + x2];
+      if (data[r2 + x0] > m) m = data[r2 + x0];
+      if (data[r2 + x] > m) m = data[r2 + x];
+      if (data[r2 + x2] > m) m = data[r2 + x2];
+      out[r1 + x] = m;
+    }
+  }
+  return { data: out, width: w, height: h };
+}
+
+/**
+ * 快速二阶方向零光晕保真约束（对应 fast_symmetric_halo_clamp）。
+ * 仅用于 8-bit 低位深宽尺度层，剔除陡峭焊冠边缘外的负向高斯过冲假暗带。
+ */
+export function fastSymmetricHaloClamp(
+  detail: Plane,
+  src: Plane,
+  baseRadius: number,
+  clampRatio = 0.90,
+): Float32Array {
+  const { width: w, height: h } = src;
+  if (Math.min(h, w) < 12) return detail.data;
+
+  const sub = Math.min(h, w) >= 360 ? 3 : Math.min(h, w) >= 96 ? 2 : 1;
+  let sSmall: Plane;
+  if (sub > 1) {
+    sSmall = resizeArea(src, Math.max(8, Math.floor(w / sub)), Math.max(8, Math.floor(h / sub)));
+  } else {
+    sSmall = src;
+  }
+  const sw = sSmall.width;
+  const sh = sSmall.height;
+  const sData = sSmall.data;
+
+  const rBase = Math.max(2, baseRadius / sub);
+  const radiiSet = new Set<number>();
+  for (const f of [0.35, 0.70, 1.10]) radiiSet.add(Math.max(1, Math.round(rBase * f)));
+  const radii = Array.from(radiiSet).sort((a, b) => a - b);
+  const maxD = radii[radii.length - 1];
+
+  const dirs: Array<[number, number]> = [[0, 1], [1, 0], [1, 1], [1, -1]];
+  const vDirs = dirs.map(() => new Float32Array(sw * sh));
+  const pDirs = dirs.map(() => new Float32Array(sw * sh));
+
+  for (let di = 0; di < dirs.length; di += 1) {
+    const [dy, dx] = dirs[di];
+    const vd = vDirs[di];
+    const pd = pDirs[di];
+    for (const d of radii) {
+      for (let y = 0; y < sh; y += 1) {
+        const y1 = clampIndex(y + dy * d, sh) * sw;
+        const y2 = clampIndex(y - dy * d, sh) * sw;
+        const row = y * sw;
+        for (let x = 0; x < sw; x += 1) {
+          const p1 = sData[y1 + clampIndex(x + dx * d, sw)];
+          const p2 = sData[y2 + clampIndex(x - dx * d, sw)];
+          const c = sData[row + x];
+          const lo = p1 < p2 ? p1 : p2;
+          const hi = p1 > p2 ? p1 : p2;
+          const v = lo - c;
+          const p = c - hi;
+          if (v > vd[row + x]) vd[row + x] = v;
+          if (p > pd[row + x]) pd[row + x] = p;
+        }
+      }
+    }
+  }
+
+  // 4 方向排序取第 2 大值 (index 2)
+  const trueValley = new Float32Array(sw * sh);
+  const truePeak = new Float32Array(sw * sh);
+  const tmp4 = new Float32Array(4);
+  for (let i = 0; i < sw * sh; i += 1) {
+    tmp4[0] = vDirs[0][i];
+    tmp4[1] = vDirs[1][i];
+    tmp4[2] = vDirs[2][i];
+    tmp4[3] = vDirs[3][i];
+    tmp4.sort();
+    trueValley[i] = tmp4[2];
+
+    tmp4[0] = pDirs[0][i];
+    tmp4[1] = pDirs[1][i];
+    tmp4[2] = pDirs[2][i];
+    tmp4[3] = pDirs[3][i];
+    tmp4.sort();
+    truePeak[i] = tmp4[2];
+  }
+
+  const sigmaEnv = Math.max(1.0, 0.22 * maxD);
+  let valEnv = gaussianBlur(dilate3x3({ data: trueValley, width: sw, height: sh }), sigmaEnv, true);
+  let pkEnv = gaussianBlur(dilate3x3({ data: truePeak, width: sw, height: sh }), sigmaEnv, true);
+  if (sub > 1) {
+    valEnv = resizeLinear(valEnv, w, h);
+    pkEnv = resizeLinear(pkEnv, w, h);
+  }
+
+  const c = Math.max(0.1, clampRatio);
+  const out = new Float32Array(detail.data.length);
+  for (let i = 0; i < out.length; i += 1) {
+    const v = detail.data[i];
+    const lo = -c * valEnv.data[i];
+    const hi = c * pkEnv.data[i];
+    out[i] = v < lo ? lo : v > hi ? hi : v;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 纯传统算法自动定位焊缝 ROI（对应 auto_detect_weld_roi）
+// ---------------------------------------------------------------------------
+
+function morphEllipticalOpen(plane: Plane, size: number): Plane {
+  const { data, width: w, height: h } = plane;
+  const r = Math.floor(size / 2);
+  const offsets: Array<[number, number]> = [];
+  for (let dy = -r; dy <= r; dy += 1) {
+    for (let dx = -r; dx <= r; dx += 1) {
+      if ((dx * dx) / (r * r) + (dy * dy) / (r * r) <= 1.0001) {
+        offsets.push([dy, dx]);
+      }
+    }
+  }
+  // erode
+  const er = new Float32Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    const row = y * w;
+    for (let x = 0; x < w; x += 1) {
+      let m = Infinity;
+      for (let k = 0; k < offsets.length; k += 1) {
+        const ny = clampIndex(y + offsets[k][0], h);
+        const nx = clampIndex(x + offsets[k][1], w);
+        const v = data[ny * w + nx];
+        if (v < m) m = v;
+      }
+      er[row + x] = m;
+    }
+  }
+  // dilate
+  const di = new Float32Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    const row = y * w;
+    for (let x = 0; x < w; x += 1) {
+      let m = -Infinity;
+      for (let k = 0; k < offsets.length; k += 1) {
+        const ny = clampIndex(y + offsets[k][0], h);
+        const nx = clampIndex(x + offsets[k][1], w);
+        const v = er[ny * w + nx];
+        if (v > m) m = v;
+      }
+      di[row + x] = m;
+    }
+  }
+  return { data: di, width: w, height: h };
+}
+
+function morphRectOp(mask: Uint8Array, w: number, h: number, kw: number, kh: number, isDilate: boolean): Uint8Array {
+  const rx = Math.floor(kw / 2);
+  const ry = Math.floor(kh / 2);
+  const tmp = new Uint8Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    const row = y * w;
+    for (let x = 0; x < w; x += 1) {
+      let hit = isDilate ? 0 : 1;
+      for (let dx = -rx; dx <= rx; dx += 1) {
+        const v = mask[row + clampIndex(x + dx, w)];
+        if (isDilate && v) { hit = 1; break; }
+        if (!isDilate && !v) { hit = 0; break; }
+      }
+      tmp[row + x] = hit;
+    }
+  }
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    const row = y * w;
+    for (let x = 0; x < w; x += 1) {
+      let hit = isDilate ? 0 : 1;
+      for (let dy = -ry; dy <= ry; dy += 1) {
+        const v = tmp[clampIndex(y + dy, h) * w + x];
+        if (isDilate && v) { hit = 1; break; }
+        if (!isDilate && !v) { hit = 0; break; }
+      }
+      out[row + x] = hit;
+    }
+  }
+  return out;
+}
+
+/**
+ * 纯传统算法自动定位焊缝区域（适配 JS/Worker，典型耗时 10~30ms）。
+ */
+export function autoDetectWeldRoi(img: Plane, valueRange: ValueRange = [0, 65535]): RoiRect {
+  const { width: w, height: h } = img;
+  if (h < 32 || w < 32) {
+    return { x: 0, y: 0, w: Math.max(1, w), h: Math.max(1, h) };
+  }
+  const [vmin, vmax] = valueRange;
+  const span = Math.max(1e-6, vmax - vmin);
+
+  const preStep = Math.max(1, Math.trunc(Math.min(h, w) / 540));
+  const preW = Math.ceil(w / preStep);
+  const preH = Math.ceil(h / preStep);
+  const preData = new Float32Array(preW * preH);
+  for (let y = 0; y < preH; y += 1) {
+    const sy = y * preStep * w;
+    const dy = y * preW;
+    for (let x = 0; x < preW; x += 1) preData[dy + x] = img.data[sy + x * preStep];
+  }
+  const scale = (1 / preStep) * Math.min(1, 184 / Math.max(1, Math.min(preW, preH)));
+  const sw = Math.max(32, Math.round(w * scale));
+  const sh = Math.max(32, Math.round(h * scale));
+  const small = resizeArea({ data: preData, width: preW, height: preH }, sw, sh);
+
+  // 1) 覆盖外围扫描仪白边漏光
+  const bx = Math.max(2, Math.round(sw * 0.045));
+  const by = Math.max(2, Math.round(sh * 0.055));
+  const clean = Float32Array.from(small.data);
+  if (by < sh && bx < sw) {
+    for (let y = 0; y < by; y += 1) clean.copyWithin(y * sw, by * sw, by * sw + sw);
+    for (let y = sh - by; y < sh; y += 1) clean.copyWithin(y * sw, (sh - by - 1) * sw, (sh - by) * sw);
+    for (let y = 0; y < sh; y += 1) {
+      const off = y * sw;
+      const lv = clean[off + bx];
+      const rv = clean[off + sw - bx - 1];
+      for (let x = 0; x < bx; x += 1) clean[off + x] = lv;
+      for (let x = sw - bx; x < sw; x += 1) clean[off + x] = rv;
+    }
+  }
+
+  const innerHist = new Float64Array(256);
+  let innerCount = 0;
+  const iy0 = sh > 2 * by ? by : 0;
+  const iy1 = sh > 2 * by ? sh - by : sh;
+  const ix0 = sw > 2 * bx ? bx : 0;
+  const ix1 = sw > 2 * bx ? sw - bx : sw;
+  for (let y = iy0; y < iy1; y += 1) {
+    const off = y * sw;
+    for (let x = ix0; x < ix1; x += 1) {
+      const b = Math.max(0, Math.min(255, Math.trunc(((clean[off + x] - vmin) / span) * 255)));
+      innerHist[b] += 1;
+      innerCount += 1;
+    }
+  }
+  const otsuT = computeOtsuThresholdU8(innerHist, Math.max(1, innerCount));
+  const otsuVal = vmin + (otsuT / 255) * span;
+  const { airThresh } = estimateFilmAirAndFog(img, valueRange);
+  const bodyThr = Math.max(
+    vmin + 0.06 * span,
+    Math.min(vmin + 0.72 * (otsuVal - vmin), airThresh * 1.35 + 0.03 * span),
+  );
+
+  let fg = new Uint8Array(sw * sh);
+  for (let y = iy0; y < iy1; y += 1) {
+    const off = y * sw;
+    for (let x = ix0; x < ix1; x += 1) fg[off + x] = clean[off + x] > bodyThr ? 1 : 0;
+  }
+  // open 5x5
+  fg = morphRectOp(morphRectOp(fg, sw, sh, 5, 5, false), sw, sh, 5, 5, true);
+
+  // 8-邻域连通域筛选管体/钢板主体
+  const labels = new Int32Array(sw * sh);
+  const queue = new Int32Array(sw * sh);
+  let nextLbl = 0;
+  let bestLbl = -1;
+  let bestScore = -1;
+  const satThr = vmin + 0.84 * span;
+  for (let i = 0; i < sw * sh; i += 1) {
+    if (!fg[i] || labels[i]) continue;
+    nextLbl += 1;
+    let qh = 0;
+    let qt = 0;
+    queue[qt++] = i;
+    labels[i] = nextLbl;
+    let minX = sw;
+    let maxX = 0;
+    let minY = sh;
+    let maxY = 0;
+    let area = 0;
+    let satCount = 0;
+    while (qh < qt) {
+      const idx = queue[qh++];
+      const cy = Math.trunc(idx / sw);
+      const cx = idx - cy * sw;
+      area += 1;
+      if (clean[idx] > satThr) satCount += 1;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= sh) continue;
+        const nRow = ny * sw;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const nx = cx + dx;
+          if (nx < 0 || nx >= sw) continue;
+          const nIdx = nRow + nx;
+          if (fg[nIdx] && !labels[nIdx]) {
+            labels[nIdx] = nextLbl;
+            queue[qt++] = nIdx;
+          }
+        }
+      }
+    }
+    if (area < 0.04 * sw * sh) continue;
+    const satFrac = satCount / area;
+    const cw = maxX - minX + 1;
+    const ch = maxY - minY + 1;
+    const spanFrac = Math.max(cw / sw, ch / sh);
+    const score = area * (1 - 0.90 * satFrac) * (spanFrac * spanFrac);
+    if (score > bestScore) {
+      bestScore = score;
+      bestLbl = nextLbl;
+    }
+  }
+
+  let compMask = new Uint8Array(sw * sh);
+  if (bestLbl > 0) {
+    const colActive = new Uint8Array(sw);
+    const minColSum = Math.max(4, Math.trunc(sh * 0.12));
+    for (let x = 0; x < sw; x += 1) {
+      let cs = 0;
+      for (let y = 0; y < sh; y += 1) {
+        const v = labels[y * sw + x] === bestLbl ? 1 : 0;
+        compMask[y * sw + x] = v;
+        cs += v;
+      }
+      colActive[x] = cs >= minColSum ? 1 : 0;
+    }
+    // close (w=15, h=21)
+    compMask = morphRectOp(morphRectOp(compMask, sw, sh, 15, 21, true), sw, sh, 15, 21, false);
+    for (let y = 0; y < sh; y += 1) {
+      const off = y * sw;
+      for (let x = 0; x < sw; x += 1) {
+        if (!colActive[x]) compMask[off + x] = 0;
+      }
+    }
+  } else {
+    compMask.fill(1);
+  }
+
+  let wx0 = sw;
+  let wx1 = 0;
+  let foundComp = false;
+  for (let y = 0; y < sh; y += 1) {
+    const off = y * sw;
+    for (let x = 0; x < sw; x += 1) {
+      if (compMask[off + x]) {
+        foundComp = true;
+        if (x < wx0) wx0 = x;
+        if (x + 1 > wx1) wx1 = x + 1;
+      }
+    }
+  }
+  if (!foundComp) {
+    return clampRoi(w, h, {
+      x: Math.trunc(w * 0.15),
+      y: Math.trunc(h * 0.35),
+      w: Math.trunc(w * 0.70),
+      h: Math.trunc(h * 0.30),
+    }) ?? { x: 0, y: 0, w, h };
+  }
+  const compW = Math.max(1, wx1 - wx0);
+
+  // 2) 形态学开运算抹除细笔画铅字并提取铅字密集区惩罚项
+  const cleanPlane: Plane = { data: clean, width: sw, height: sh };
+  const opened = morphEllipticalOpen(cleanPlane, 9);
+  const tophat = new Float32Array(sw * sh);
+  for (let i = 0; i < sw * sh; i += 1) tophat[i] = Math.max(0, clean[i] - opened.data[i]);
+
+  const sharpEdge = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y += 1) {
+    const y0 = reflect101(y - 1, sh) * sw;
+    const y1 = y * sw;
+    const y2 = reflect101(y + 1, sh) * sw;
+    for (let x = 0; x < sw; x += 1) {
+      const x0 = reflect101(x - 1, sw);
+      const x2 = reflect101(x + 1, sw);
+      const gx = (tophat[y0 + x2] + 2 * tophat[y1 + x2] + tophat[y2 + x2]) -
+                 (tophat[y0 + x0] + 2 * tophat[y1 + x0] + tophat[y2 + x0]);
+      const gy = (tophat[y2 + x0] + 2 * tophat[y2 + x] + tophat[y2 + x2]) -
+                 (tophat[y0 + x0] + 2 * tophat[y0 + x] + tophat[y0 + x2]);
+      sharpEdge[y1 + x] = Math.hypot(gx, gy);
+    }
+  }
+
+  // 3) 纵向多尺度 DoG 曲率
+  const hOp = blur1DHorizontal(opened, 5, 1.5, true);
+  const gFine = blur1DVertical(hOp, Math.round(2 * 8 + 1) | 1, 2.0, true);
+  const gMid = blur1DVertical(hOp, Math.round(8.5 * 8 + 1) | 1, 8.5, true);
+  const gWide = blur1DVertical(hOp, Math.round(16 * 8 + 1) | 1, 16.0, true);
+  const weldSig = new Float32Array(sw * sh);
+  for (let i = 0; i < sw * sh; i += 1) {
+    weldSig[i] = Math.abs(gFine.data[i] - gMid.data[i]) + 0.75 * Math.abs(gMid.data[i] - gWide.data[i]);
+  }
+
+  const erX = Math.max(3, Math.round(compW * 0.10));
+  let innerMask = Uint8Array.from(compMask);
+  let innerNz = 0;
+  if (wx1 - wx0 > 2 * erX + 4) {
+    for (let y = 0; y < sh; y += 1) {
+      const off = y * sw;
+      for (let x = 0; x < wx0 + erX; x += 1) innerMask[off + x] = 0;
+      for (let x = Math.max(0, wx1 - erX); x < sw; x += 1) innerMask[off + x] = 0;
+    }
+  }
+  for (let i = 0; i < innerMask.length; i += 1) innerNz += innerMask[i];
+  if (innerNz < 40) innerMask = compMask;
+
+  const fx0 = Math.min(sw - 1, wx0 + erX);
+  const fx1 = Math.max(fx0 + 1, wx1 - erX);
+  const minRowW = Math.max(4, Math.trunc(compW * 0.12));
+  const rowScore = new Float32Array(sh);
+  const textPen = new Float32Array(sh);
+
+  for (let y = 0; y < sh; y += 1) {
+    const off = y * sw;
+    let cnt = 0;
+    for (let x = 0; x < sw; x += 1) cnt += innerMask[off + x];
+    const useFallback = cnt < minRowW;
+    const len = useFallback ? (fx1 - fx0) : cnt;
+    const wArr = new Float32Array(len);
+    const tArr = new Float32Array(len);
+    let p = 0;
+    if (useFallback) {
+      for (let x = fx0; x < fx1; x += 1) {
+        wArr[p] = weldSig[off + x];
+        tArr[p] = sharpEdge[off + x];
+        p += 1;
+      }
+    } else {
+      for (let x = 0; x < sw; x += 1) {
+        if (innerMask[off + x]) {
+          wArr[p] = weldSig[off + x];
+          tArr[p] = sharpEdge[off + x];
+          p += 1;
+        }
+      }
+    }
+    wArr.sort();
+    tArr.sort();
+    rowScore[y] = 0.60 * percentileSorted(wArr, 55) + 0.40 * percentileSorted(wArr, 85);
+    textPen[y] = percentileSorted(tArr, 92);
+  }
+
+  const bandSig = blur1DVertical({ data: rowScore, width: 1, height: sh }, Math.round(Math.max(1, sh * 0.065) * 8 + 1) | 1, Math.max(1, sh * 0.065), false).data;
+  const bandTxt = blur1DVertical({ data: textPen, width: 1, height: sh }, Math.round(Math.max(1, sh * 0.095) * 8 + 1) | 1, Math.max(1, sh * 0.095), false).data;
+  let maxTxt = 1e-6;
+  for (let y = 0; y < sh; y += 1) if (bandTxt[y] > maxTxt) maxTxt = bandTxt[y];
+
+  const finalScore = new Float32Array(sh);
+  const topCut = Math.min(sh - 2, Math.max(by + 4, Math.round(sh * 0.15)));
+  const botCut = Math.max(topCut + 1, Math.min(sh - by - 4, Math.round(sh * 0.88)));
+  for (let y = topCut; y < botCut; y += 1) {
+    finalScore[y] = bandSig[y] * Math.max(0.12, 1 - 0.88 * (bandTxt[y] / maxTxt));
+  }
+
+  let peakY = topCut;
+  for (let y = topCut + 1; y < botCut; y += 1) {
+    if (finalScore[y] > finalScore[peakY]) peakY = y;
+  }
+  const thr = 0.42 * finalScore[peakY];
+  let ry0 = peakY;
+  let ry1 = peakY;
+  while (ry0 > topCut && finalScore[ry0 - 1] >= thr) ry0 -= 1;
+  while (ry1 + 1 < botCut && finalScore[ry1 + 1] >= thr) ry1 += 1;
+
+  const padY = Math.max(4, Math.round(sh * 0.045));
+  ry0 = Math.max(0, ry0 - padY);
+  ry1 = Math.min(sh, ry1 + padY);
+  const minBh = Math.round(sh * 0.25);
+  const maxBh = Math.round(sh * 0.38);
+  if (ry1 - ry0 < minBh) {
+    const c = Math.trunc((ry0 + ry1) / 2);
+    ry0 = Math.max(0, c - Math.trunc(minBh / 2));
+    ry1 = Math.min(sh, ry0 + minBh);
+  } else if (ry1 - ry0 > maxBh) {
+    const c = Math.trunc((ry0 + ry1) / 2);
+    ry0 = Math.max(0, c - Math.trunc(maxBh / 2));
+    ry1 = Math.min(sh, ry0 + maxBh);
+  }
+
+  const padX = Math.max(3, Math.round(sw * 0.02));
+  const xsList: number[] = [];
+  if (w > 1.8 * h && (wx1 - wx0) > 0.55 * sw && sw > 2 * bx) {
+    const wideThr = vmin + (Math.max(10, 0.35 * otsuT) / 255) * span;
+    for (let y = ry0; y < ry1; y += 1) {
+      const off = y * sw;
+      for (let x = bx; x < sw - bx; x += 1) {
+        if (clean[off + x] > wideThr) xsList.push(x);
+      }
+    }
+  } else {
+    const xThr = vmin + 0.65 * (otsuVal - vmin);
+    for (let y = ry0; y < ry1; y += 1) {
+      const off = y * sw;
+      for (let x = 0; x < sw; x += 1) {
+        if (compMask[off + x] && clean[off + x] > xThr) xsList.push(x);
+      }
+    }
+    if (xsList.length < 10) {
+      for (let y = ry0; y < ry1; y += 1) {
+        const off = y * sw;
+        for (let x = 0; x < sw; x += 1) {
+          if (compMask[off + x]) xsList.push(x);
+        }
+      }
+    }
+  }
+
+  let bx0: number;
+  let bx1: number;
+  if (xsList.length >= 10) {
+    const xArr = Float32Array.from(xsList).sort();
+    const isWide = w > 1.8 * h && (wx1 - wx0) > 0.55 * sw && sw > 2 * bx;
+    bx0 = Math.max(0, Math.trunc(percentileSorted(xArr, isWide ? 0.5 : 1.0)) - padX);
+    bx1 = Math.min(sw, Math.trunc(percentileSorted(xArr, isWide ? 99.5 : 99.0)) + padX);
+  } else {
+    bx0 = Math.max(0, wx0 - padX);
+    bx1 = Math.min(sw, wx1 + padX);
+  }
+
+  const rx = Math.max(0, Math.round(bx0 / scale));
+  const ry = Math.max(0, Math.round(ry0 / scale));
+  const rw = Math.min(w - rx, Math.round((bx1 - bx0) / scale));
+  const rh = Math.min(h - ry, Math.round((ry1 - ry0) / scale));
+  return clampRoi(w, h, { x: rx, y: ry, w: rw, h: rh }) ??
+    clampRoi(w, h, {
+      x: Math.trunc(w * 0.15),
+      y: Math.trunc(h * 0.35),
+      w: Math.trunc(w * 0.70),
+      h: Math.trunc(h * 0.30),
+    }) ?? { x: 0, y: 0, w, h };
+}
+
+// ---------------------------------------------------------------------------
+// MUSICA+ 三阶段管线：金字塔缓存 → 重建 → 窗口显示
+// ---------------------------------------------------------------------------
+
+export interface MusicaPyramid {
+  width: number;
+  height: number;
+  destripe: number;
+  preSmoothSigma: number;
+  fixDetectorBorder: boolean;
+  fog: number;
+  airThr: number;
+  scaleUnit: number;
+  norm: Plane;
+  g1: Plane;
+  g2s: Plane;
+  g2: Plane;
+  g3: Plane;
+  ds2: number;
+  borderDelta: Float32Array | null;
+}
+
+/**
+ * 构建并缓存 MUSICA+ 去条纹归一化图与三级高斯金字塔。
+ * 调增益/幂指数/聚焦度/分位数滑块时可直接复用，免除重复卷积。
+ */
+export function buildMusicaPyramid(
+  img: Plane,
+  valueRange: ValueRange,
+  destripe: number,
+  preSmoothSigma = 0,
+  fixDetectorBorder = true,
+  cachedAirFog?: { fog: number; airThresh: number },
+  cachedNorm?: { norm: Plane; borderDelta: Float32Array | null },
+): MusicaPyramid {
+  const { width: w, height: h } = img;
+  const [vmin, vmax] = valueRange;
+  const span = Math.max(1, vmax - vmin);
+  const { fog, airThresh: airThr } = cachedAirFog ?? estimateFilmAirAndFog(img, valueRange);
+
+  let norm: Plane;
+  let borderDelta: Float32Array | null;
+  if (cachedNorm) {
+    norm = cachedNorm.norm;
+    borderDelta = cachedNorm.borderDelta;
+  } else {
+    const normData = new Float32Array(w * h);
+    const invSpan = 1 / span;
+    for (let i = 0; i < normData.length; i += 1) {
+      const v = (img.data[i] - vmin) * invSpan;
+      normData[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+    norm = { data: normData, width: w, height: h };
+    borderDelta = null;
+    if (fixDetectorBorder) {
+      const filled = fillDetectorBorder(norm);
+      if (filled) {
+        borderDelta = new Float32Array(w * h);
+        for (let i = 0; i < borderDelta.length; i += 1) borderDelta[i] = normData[i] - filled.data[i];
+        norm = filled;
+      }
+    }
+    if (destripe > 0.01) {
+      norm = suppressScannerStreaks(norm, destripe);
+    }
+  }
+
+  const scaleUnit = Math.max(0.12, Math.min(2.2, Math.min(h, w) / 1600));
+  const work = preSmoothSigma > 0.05 ? gaussianBlur(norm, preSmoothSigma) : norm;
+
+  const g1 = fastGaussianBlur(work, 1.6 * scaleUnit);
+  const s2 = 8.0 * scaleUnit;
+  const ds2 = Math.min(4, Math.max(1, Math.trunc(s2 / 2.5)));
+  let g2s: Plane;
+  let g2: Plane;
+  if (ds2 > 1 && Math.min(h, w) >= ds2 * 16) {
+    const sw2 = Math.max(8, Math.floor(w / ds2));
+    const sh2 = Math.max(8, Math.floor(h / ds2));
+    const sub2 = resizeArea(work, sw2, sh2);
+    g2s = gaussianBlur(sub2, s2 / ds2);
+    g2 = resizeLinear(g2s, w, h);
+  } else {
+    g2s = gaussianBlur(work, s2);
+    g2 = g2s;
+  }
+  const g3 = fastGaussianBlur(work, 52.0 * scaleUnit);
+
+  return {
+    width: w,
+    height: h,
+    destripe,
+    preSmoothSigma,
+    fixDetectorBorder,
+    fog,
+    airThr,
+    scaleUnit,
+    norm,
+    g1,
+    g2s,
+    g2,
+    g3,
+    ds2: ds2 > 1 && Math.min(h, w) >= ds2 * 16 ? ds2 : 1,
+    borderDelta,
+  };
+}
+
+/** 与窗位/窗宽微调无关的重建图，可缓存后反复用于 renderMusicaDisplay。 */
+export interface MusicaReconstruction {
+  width: number;
+  height: number;
+  roi: RoiRect;
   rec: Float32Array;
   /** 原始 ROI 的鲁棒上下界（用于报告等效 WL/WW，原生灰度单位）。 */
   rawLo: number;
@@ -864,131 +1770,316 @@ export interface HybridReconstruction {
   /** 重建图 ROI 的鲁棒上下界（用于实际显示窗口）。 */
   recLo: number;
   recHi: number;
+  /** 对应金字塔，供 Worker 缓存复用。 */
+  pyramid: MusicaPyramid;
 }
 
-export function buildHybridReconstruction(
+/** 兼容旧类型名 */
+export type HybridReconstruction = MusicaReconstruction;
+
+export function buildMusicaReconstruction(
   img: Plane,
   roiIn: RoiRect | null,
   valueRange: ValueRange,
-  params: HybridWeldParams = WELD_BALANCED_PARAMS,
-): HybridReconstruction {
+  params: MusicaParams = MUSICA_DEFAULT_PARAMS,
+  cachedPyramid?: MusicaPyramid | null,
+): MusicaReconstruction {
   const { width: w, height: h } = img;
-  const roi = clampRoi(w, h, roiIn);
   const [vmin, vmax] = valueRange;
   const span = Math.max(1, vmax - vmin);
+  const isLowBit = span <= 512;
 
-  const raw = robustRoiBounds(
-    extractRoi(img, roi).data, params.lowPct, params.highPct, params.excludeBg, 0.04, valueRange,
+  const clamped = clampRoi(w, h, roiIn);
+  const effRoi = clamped ?? autoDetectWeldRoi(img, valueRange);
+
+  // 超宽对接焊缝放宽中心权重避免压低左右两端；椭圆管焊缝保持中心聚焦防止切线亮边劫持窗宽
+  const effCf = effRoi.w > 3.0 * Math.max(1, effRoi.h)
+    ? Math.min(params.centerFocus, 0.20)
+    : params.centerFocus;
+
+  const scaleUnit = Math.max(0.12, Math.min(2.2, Math.min(h, w) / 1600));
+
+  // 复用归一化图与去条纹结果（如仅调整 preSmoothSigma 时）
+  const canReuseNorm =
+    !!cachedPyramid &&
+    cachedPyramid.width === w &&
+    cachedPyramid.height === h &&
+    Math.abs(cachedPyramid.destripe - params.destripe) < 1e-4 &&
+    cachedPyramid.fixDetectorBorder === params.fixDetectorBorder;
+
+  let pyramid: MusicaPyramid;
+  if (canReuseNorm && cachedPyramid) {
+    const sigmaNoise = estimateNoiseMad(extractRoi(cachedPyramid.norm, effRoi));
+    const preSmoothSigma =
+      sigmaNoise > 0.0065 && params.noiseCoring > 0.5
+        ? Math.min(1.35, 0.42 * params.noiseCoring * (sigmaNoise / 0.0065)) * scaleUnit
+        : 0;
+    if (Math.abs(cachedPyramid.preSmoothSigma - preSmoothSigma) < 0.03) {
+      pyramid = cachedPyramid;
+    } else {
+      pyramid = buildMusicaPyramid(
+        img,
+        valueRange,
+        params.destripe,
+        preSmoothSigma,
+        params.fixDetectorBorder,
+        { fog: cachedPyramid.fog, airThresh: cachedPyramid.airThr },
+        { norm: cachedPyramid.norm, borderDelta: cachedPyramid.borderDelta },
+      );
+    }
+  } else {
+    // 先构建归一化图 + 去条纹，再依据 ROI 噪声决定是否施加自适应微预平滑
+    const airFog = estimateFilmAirAndFog(img, valueRange);
+    const normData = new Float32Array(w * h);
+    const invSpan = 1 / span;
+    for (let i = 0; i < normData.length; i += 1) {
+      const v = (img.data[i] - vmin) * invSpan;
+      normData[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+    let norm: Plane = { data: normData, width: w, height: h };
+    let borderDelta: Float32Array | null = null;
+    if (params.fixDetectorBorder) {
+      const filled = fillDetectorBorder(norm);
+      if (filled) {
+        borderDelta = new Float32Array(w * h);
+        for (let i = 0; i < borderDelta.length; i += 1) borderDelta[i] = normData[i] - filled.data[i];
+        norm = filled;
+      }
+    }
+    if (params.destripe > 0.01) {
+      norm = suppressScannerStreaks(norm, params.destripe);
+    }
+    const sigmaNoise0 = estimateNoiseMad(extractRoi(norm, effRoi));
+    const preSmoothSigma =
+      sigmaNoise0 > 0.0065 && params.noiseCoring > 0.5
+        ? Math.min(1.35, 0.42 * params.noiseCoring * (sigmaNoise0 / 0.0065)) * scaleUnit
+        : 0;
+    pyramid = buildMusicaPyramid(
+      img,
+      valueRange,
+      params.destripe,
+      preSmoothSigma,
+      params.fixDetectorBorder,
+      airFog,
+      { norm, borderDelta },
+    );
+  }
+
+  const raw = smartWeldRoiBounds(
+    img,
+    effRoi,
+    params.lowPct,
+    params.highPct,
+    params.excludeBg,
+    effCf,
+    valueRange,
+    pyramid.airThr,
   );
 
-  const normData = new Float32Array(w * h);
-  for (let i = 0; i < normData.length; i += 1) {
-    const v = (img.data[i] - vmin) / span;
-    normData[i] = v < 0 ? 0 : v > 1 ? 1 : v;
-  }
-  let norm: Plane = { data: normData, width: w, height: h };
-  // 边缘条修正：滤波用替换后的图，边缘条原有明暗差在重建时加回
-  let borderDelta: Float32Array | null = null;
-  if (params.fixDetectorBorder) {
-    const filled = fillDetectorBorder(norm);
-    if (filled) {
-      borderDelta = new Float32Array(w * h);
-      for (let i = 0; i < borderDelta.length; i += 1) borderDelta[i] = normData[i] - filled.data[i];
-      norm = filled;
-    }
-  }
-  const sigmaNoise = estimateNoiseMad(extractRoi(norm, roi));
+  const { norm, g1, g2s, g2, g3, ds2, fog, borderDelta } = pyramid;
+  const sigmaNoise = estimateNoiseMad(extractRoi(norm, effRoi));
 
-  // 1) 前置保边去颗粒：先去除单像素雪花噪点，保留裂纹/细丝边缘
-  const work = params.grainSuppress > 0.01
-    ? bilateralFilter(norm, 5, Math.max(0.004, 2.8 * params.grainSuppress * sigmaNoise), 2.2)
-    : norm;
-
-  const smooth = params.denoiseSigma > 0.1 ? fastGaussianBlur(work, params.denoiseSigma) : work;
-  const base = fastGuidedFilter(smooth, smooth, params.guideRadius, 0.005, 2);
-
-  // 2) 中尺度特征分离（突出 3~35px 的气孔/夹渣/未焊透）
-  const midSmooth = fastGaussianBlur(base, params.midSigma);
-  const midRoi = median(extractRoi(midSmooth, roi).data);
-
-  const midGain = 0.95 * params.detailGain + 0.3;
-  const fineGain = 0.62 * params.detailGain;
-  const coring = params.noiseCoring * sigmaNoise;
-  const rec = new Float32Array(w * h);
-  let recMin = Infinity;
-  let recMax = -Infinity;
-  for (let i = 0; i < rec.length; i += 1) {
-    const ms = midSmooth.data[i];
-    const b = base.data[i];
-    let fine = smooth.data[i] - b;
+  const n = w * h;
+  const fine = new Float32Array(n);
+  const medium = new Float32Array(n);
+  const coring = Math.max(0, params.noiseCoring * sigmaNoise);
+  for (let i = 0; i < n; i += 1) {
+    let f = norm.data[i] - g1.data[i];
     if (coring > 1e-7) {
-      const mag = Math.abs(fine) - coring;
-      fine = mag > 0 ? Math.sign(fine) * mag : 0;
+      const mag = Math.abs(f) - coring;
+      f = mag > 0 ? (f < 0 ? -mag : mag) : 0;
     }
-    let v = midRoi + params.bgKeep * (ms - midRoi) + midGain * (b - ms) + fineGain * fine;
-    if (borderDelta) v += borderDelta[i];
-    rec[i] = v;
-    if (v < recMin) recMin = v;
-    if (v > recMax) recMax = v;
+    fine[i] = f;
+    medium[i] = g1.data[i] - g2.data[i];
   }
 
-  const recBounds = robustRoiBounds(
-    extractRoi({ data: rec, width: w, height: h }, roi).data,
-    params.lowPct, params.highPct, params.excludeBg, 0.02, [recMin, recMax],
-  );
+  // ROI 前景掩膜与加权参考幅值
+  const stStep = Math.max(1, Math.trunc(Math.min(effRoi.h, effRoi.w) / 256));
+  const subRaw = sampleRoiSubGrid(img, effRoi, stStep);
+  const fgMask = buildRoiFgMask(subRaw, true, pyramid.airThr, valueRange, params.excludeBg);
+  const cf = Math.min(1, Math.max(0, effCf));
+
+  const medSub = sampleRoiSubGrid({ data: medium, width: w, height: h }, effRoi, stStep);
+  const g2Sub = sampleRoiSubGrid(g2, effRoi, stStep);
+  const g3Sub = sampleRoiSubGrid(g3, effRoi, stStep);
+  const medAbs: number[] = [];
+  const brdAbs: number[] = [];
+  for (let i = 0; i < fgMask.length; i += 1) {
+    if (fgMask[i]) {
+      medAbs.push(Math.abs(medSub.data[i]));
+      brdAbs.push(Math.abs(g2Sub.data[i] - g3Sub.data[i]));
+    }
+  }
+  const medArr = Float32Array.from(medAbs.length > 0 ? medAbs : medSub.data.map(Math.abs)).sort();
+  const brdArr = Float32Array.from(
+    brdAbs.length > 0 ? brdAbs : g2Sub.data.map((v, i) => Math.abs(v - g3Sub.data[i])),
+  ).sort();
+  const medRef = Math.max(1e-3, percentileSorted(medArr, 95));
+  const brdRef = Math.max(1e-3, percentileSorted(brdArr, 95));
+
+  // 噪声自适应有界斜率 C^∞ MUSICA 曲线（4097 点 1D LUT）
+  const p = Math.min(1.15, Math.max(0.35, params.nonlinearP));
+  const noiseFactor = 1 + 0.65 * Math.max(0, params.noiseCoring - 1);
+  const tauMed = Math.max(0.045 * medRef, noiseFactor * (isLowBit ? 0.85 : 0.45) * sigmaNoise);
+  const tauBrd = Math.max(0.045 * brdRef, 0.40 * noiseFactor * sigmaNoise);
+
+  const mediumNl = lutMusicaPower(medium, medRef, p, tauMed);
+  let broadNl: Float32Array;
+  if (ds2 > 1) {
+    const g3s2 = resizeArea(g3, g2s.width, g2s.height);
+    const brdS = new Float32Array(g2s.data.length);
+    for (let i = 0; i < brdS.length; i += 1) brdS[i] = g2s.data[i] - g3s2.data[i];
+    const brdIn = isLowBit
+      ? fastSymmetricHaloClamp({ data: brdS, width: g2s.width, height: g2s.height }, g2s, (52.0 * scaleUnit) / ds2, 0.90)
+      : brdS;
+    const broadNlS = lutMusicaPower(brdIn, brdRef, p, tauBrd);
+    broadNl = resizeLinear({ data: broadNlS, width: g2s.width, height: g2s.height }, w, h).data;
+  } else {
+    const brdData = new Float32Array(n);
+    for (let i = 0; i < n; i += 1) brdData[i] = g2.data[i] - g3.data[i];
+    const brdIn = isLowBit
+      ? fastSymmetricHaloClamp({ data: brdData, width: w, height: h }, g2, 52.0 * scaleUnit, 0.90)
+      : brdData;
+    broadNl = lutMusicaPower(brdIn, brdRef, p, tauBrd);
+  }
+
+  // 胶片底雾空气保护（仅抑制贴近底雾的管外黑空气，不误伤暗钢板母材）
+  const fogN = Math.max(0, (fog - vmin) / span);
+  const fogLo = fogN + 0.008;
+  const invFogRamp = 1 / 0.028;
+
+  // 无缝焊缝高频聚焦 + 框外极亮铅字/标牌抗黑环保护（1/8 缩略网格生成）
+  const wf = Math.min(1, Math.max(0, params.weldFocus));
+  let wFocusFull: Float32Array | null = null;
+  if (wf > 0.01 && Math.min(h, w) >= 64) {
+    const msDs = 8;
+    const mw = Math.max(16, Math.floor(w / msDs));
+    const mh = Math.max(16, Math.floor(h / msDs));
+    const mData = new Float32Array(mw * mh).fill(1 - 0.72 * wf);
+    const sx0 = Math.max(0, Math.trunc(effRoi.x / msDs));
+    const sy0 = Math.max(0, Math.trunc(effRoi.y / msDs));
+    const sx1 = Math.min(mw, Math.trunc((effRoi.x + effRoi.w + msDs - 1) / msDs));
+    const sy1 = Math.min(mh, Math.trunc((effRoi.y + effRoi.h + msDs - 1) / msDs));
+    for (let y = sy0; y < sy1; y += 1) {
+      const off = y * mw;
+      for (let x = sx0; x < sx1; x += 1) mData[off + x] = 1;
+    }
+    const sigM = Math.max(2.5, (0.18 * Math.min(effRoi.w, effRoi.h)) / msDs);
+    const mBlur = gaussianBlur({ data: mData, width: mw, height: mh }, sigM, true);
+
+    const g2M = resizeArea(g2, mw, mh);
+    const cy0M = sy0 + Math.trunc((sy1 - sy0) / 6);
+    const cy1M = sy1 - Math.trunc((sy1 - sy0) / 6);
+    const cx0M = sx0 + Math.trunc((sx1 - sx0) / 8);
+    const cx1M = sx1 - Math.trunc((sx1 - sx0) / 8);
+    let coreBlur: Float32Array | null = null;
+    if (cy1M > cy0M && cx1M > cx0M) {
+      const cData = new Float32Array(mw * mh);
+      for (let y = cy0M; y < cy1M; y += 1) {
+        const off = y * mw;
+        for (let x = cx0M; x < cx1M; x += 1) cData[off + x] = 1;
+      }
+      coreBlur = gaussianBlur({ data: cData, width: mw, height: mh }, Math.max(1.5, 0.5 * sigM), true).data;
+    }
+    for (let i = 0; i < mw * mh; i += 1) {
+      const hgRaw = (g2M.data[i] - 0.82) / 0.12;
+      const hgClip = hgRaw < 0 ? 0 : hgRaw > 1 ? 1 : hgRaw;
+      const hiGuard = 1 - wf * 0.65 * hgClip;
+      const cVal = coreBlur ? coreBlur[i] : 0;
+      mBlur.data[i] *= cVal + (1 - cVal) * hiGuard;
+    }
+    wFocusFull = resizeLinear(mBlur, w, h).data;
+  }
+
+  // 以 ROI 前景在 g3 基底上的中心加权中位数为锚点重构
+  const midBase = weightedMaskedPercentiles(g3Sub, fgMask, cf, [50]).quantiles[0];
+  const broadGain = params.broadRatio * params.mediumGain;
+  const fineGain = params.fineGain;
+  const medGain = params.mediumGain;
+  const coarseKeep = params.coarseKeep;
+
+  const rec = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const airRaw = (g2.data[i] - fogLo) * invFogRamp;
+    const wAirClip = airRaw < 0.12 ? 0.12 : airRaw > 1.0 ? 1.0 : airRaw;
+    const wDetail = wFocusFull ? wFocusFull[i] * wAirClip : wAirClip;
+    let v =
+      midBase +
+      coarseKeep * (g3.data[i] - midBase) +
+      (fineGain * fine[i] + medGain * mediumNl[i]) * wDetail +
+      broadGain * broadNl[i] * wAirClip;
+    if (borderDelta) v += coarseKeep * borderDelta[i];
+    rec[i] = v;
+  }
+
+  const recSub = sampleRoiSubGrid({ data: rec, width: w, height: h }, effRoi, stStep);
+  let [recLo, recHi] = weightedMaskedPercentiles(recSub, fgMask, cf, [params.lowPct, params.highPct]).quantiles;
+  if (recHi - recLo < 1e-4) {
+    const midR = 0.5 * (recLo + recHi);
+    recLo = midR - 0.02;
+    recHi = midR + 0.02;
+  }
 
   return {
     width: w,
     height: h,
-    roi,
+    roi: effRoi,
     rec,
     rawLo: raw.lo,
     rawHi: raw.hi,
-    recLo: recBounds.lo,
-    recHi: recBounds.hi,
+    recLo,
+    recHi,
+    pyramid,
   };
+}
+
+/** 兼容旧函数名 */
+export function buildHybridReconstruction(
+  img: Plane,
+  roiIn: RoiRect | null,
+  valueRange: ValueRange,
+  params: MusicaParams = MUSICA_DEFAULT_PARAMS,
+): MusicaReconstruction {
+  return buildMusicaReconstruction(img, roiIn, valueRange, params);
 }
 
 /** 等效窗位/窗宽（原生灰度单位），与 Python 版 EnhancementResult.wl / ww 一致。 */
 export function equivalentWindow(
-  recon: Pick<HybridReconstruction, 'rawLo' | 'rawHi'>,
+  recon: Pick<MusicaReconstruction, 'rawLo' | 'rawHi'>,
   wlOffsetPct = 0,
   wwScale = 1,
 ): { wl: number; ww: number } {
-  return boundsToWlww(recon.rawLo, recon.rawHi, 0.08, wlOffsetPct, wwScale);
+  return boundsToWlww(recon.rawLo, recon.rawHi, 0.05, wlOffsetPct, wwScale);
 }
 
-export function renderHybridDisplay(
-  recon: HybridReconstruction,
-  params: HybridWeldParams = WELD_BALANCED_PARAMS,
+export function renderMusicaDisplay(
+  recon: MusicaReconstruction,
+  _params: MusicaParams = MUSICA_DEFAULT_PARAMS,
   wlOffsetPct = 0,
   wwScale = 1,
 ): { display: Uint8Array; wl: number; ww: number } {
-  const { width: w, height: h } = recon;
-  const recWin = boundsToWlww(recon.recLo, recon.recHi, 0.06, wlOffsetPct, wwScale);
-  const windowed = applyLinearWindowNorm(recon.rec, recWin.wl, recWin.ww);
-
-  // 3) 温和 16-bit CLAHE
-  let mapped = windowed;
-  const alpha = Math.min(1, Math.max(0, params.claheMix));
-  if (alpha > 0.01) {
-    const eq = clahe16({ data: windowed, width: w, height: h }, params.claheClip, 10);
-    mapped = new Float32Array(windowed.length);
-    for (let i = 0; i < mapped.length; i += 1) mapped[i] = (1 - alpha) * windowed[i] + alpha * eq[i];
-  }
-
-  // 4) 后置保边去颗粒：抹平 CLAHE 带来的残余颗粒感
-  if (params.grainSuppress > 0.01) {
-    mapped = bilateralFilter({ data: mapped, width: w, height: h }, 7, 0.045 * params.grainSuppress, 2.5).data;
-  }
-
-  const display = new Uint8Array(mapped.length);
-  for (let i = 0; i < mapped.length; i += 1) {
-    const v = mapped[i] * 255 + 0.5;
+  const recWin = boundsToWlww(recon.recLo, recon.recHi, 0.045, wlOffsetPct, wwScale);
+  const wwSafe = Math.max(1e-6, recWin.ww);
+  const lo = recWin.wl - 0.5 * wwSafe;
+  const inv = 255 / wwSafe;
+  const rec = recon.rec;
+  const display = new Uint8Array(rec.length);
+  for (let i = 0; i < rec.length; i += 1) {
+    const v = (rec[i] - lo) * inv + 0.5;
     display[i] = v <= 0 ? 0 : v >= 255 ? 255 : Math.trunc(v);
   }
   const { wl, ww } = equivalentWindow(recon, wlOffsetPct, wwScale);
   return { display, wl, ww };
+}
+
+/** 兼容旧函数名 */
+export function renderHybridDisplay(
+  recon: MusicaReconstruction,
+  params: MusicaParams = MUSICA_DEFAULT_PARAMS,
+  wlOffsetPct = 0,
+  wwScale = 1,
+): { display: Uint8Array; wl: number; ww: number } {
+  return renderMusicaDisplay(recon, params, wlOffsetPct, wwScale);
 }
 
 /** 拖动预览用的降采样缓冲（长边不超过 PREVIEW_MAX_SIDE）。 */
@@ -1000,7 +2091,7 @@ export function makePreviewPlane(img: Plane, maxSide = PREVIEW_MAX_SIDE): { plan
   return { plane: resizeArea(img, dw, dh), scale };
 }
 
-/** 原图坐标 ROI 换算到预览缓冲坐标（与 demo_integrate.py 的 refresh_drag 一致）。 */
+/** 原图坐标 ROI 换算到预览缓冲坐标。 */
 export function scaleRoiToPreview(roi: RoiRect, scale: number): RoiRect {
   return {
     x: Math.round(roi.x * scale),
@@ -1010,24 +2101,14 @@ export function scaleRoiToPreview(roi: RoiRect, scale: number): RoiRect {
   };
 }
 
-/**
- * 预览缓冲上运行时，按缩放比例同步缩放所有空间尺度，使预览与全分辨率结果作用于相同的物理范围。
- *（demo_integrate.py 只缩放了 denoise_sigma，引导滤波半径和中尺度模糊未缩放，
- *  导致预览比最终结果明显更亮更平滑，拖动时看起来和松手后的效果不一致。）
- */
-export function scaleParamsForPreview(params: HybridWeldParams, scale: number): HybridWeldParams {
-  if (scale >= 0.99) return params;
-  return {
-    ...params,
-    denoiseSigma: params.denoiseSigma * scale,
-    guideRadius: Math.max(2, Math.round(params.guideRadius * scale)),
-    midSigma: Math.max(1, params.midSigma * scale),
-  };
+/** MUSICA+ 内部空间尺度按 scaleUnit 自动适应分辨率，无需外部改写参数。 */
+export function scaleParamsForPreview(params: MusicaParams, _scale: number): MusicaParams {
+  return { ...params };
 }
 
-/** 等效窗位/窗宽 → Python 版的手动微调量（wl_offset_pct, ww_scale）。 */
+/** 等效窗位/窗宽 → 手动微调量（wlOffsetPct, wwScale）。 */
 export function windowToAdjust(
-  recon: Pick<HybridReconstruction, 'rawLo' | 'rawHi'>,
+  recon: Pick<MusicaReconstruction, 'rawLo' | 'rawHi'>,
   ww: number,
   wl: number,
 ): { wlOffsetPct: number; wwScale: number } {

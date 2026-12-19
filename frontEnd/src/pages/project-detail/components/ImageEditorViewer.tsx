@@ -82,6 +82,7 @@ import { fileThumbnailPath } from "../../../utils/constans";
 import { TaskFile, Report, DefectType, DefectRecord } from "../../../utils/data";
 import GeometricMeasureTool from '../tool/GeometricMeasureTool';
 import { useWindowLevelTool,preprocessToGrayCache } from '../tool/WindowLevelTool';
+import WindowEnhancePanel from '../tool/WindowEnhancePanel';
 import { registerImageSource } from "../../../utils/highBitImage";
 import Ruler from '../tool/Ruler';
 import DefectMarking, { DrawingType } from '../tool/DefectMarking';
@@ -846,6 +847,26 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   const [isSpacePressed, setIsSpacePressed] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState({ x: 0, y: 0 });
+
+  // 平移期间绑定全局监听，确保快速拖动或光标滑出图片边缘时仍跟手且松开必结束
+  useEffect(() => {
+    if (!isPanning) return;
+    const handleWindowMouseMove = (e: MouseEvent) => {
+      setPosition({
+        x: e.clientX - panStart.x,
+        y: e.clientY - panStart.y,
+      });
+    };
+    const stopPan = () => setIsPanning(false);
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', stopPan);
+    window.addEventListener('blur', stopPan);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', stopPan);
+      window.removeEventListener('blur', stopPan);
+    };
+  }, [isPanning, panStart.x, panStart.y]);
 
   // 标尺相关状态
   const imageWrapperRef = useRef<HTMLDivElement>(null);
@@ -1734,8 +1755,12 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     isEnhanced: isWindowEnhanced, // 是否处于 ROI 融合增强显示
     isEnhancing: isWindowEnhancing, // 全分辨率增强是否在后台计算
     getMeasurementCanvas, // 测量用线性调窗画布（不受增强影响）
-    enhancePreset, // ROI 增强预设：标准 / 强降噪
+    enhancePreset, // ROI 增强预设：标准 / 强降噪 / 自定义
     setEnhancePreset,
+    enhanceParams, // MUSICA+ 算法调优参数
+    updateEnhanceParams,
+    resetEnhanceParams,
+    triggerAutoWeldEnhance,
     imageReady, // 从 hook 获取图片渲染完成状态
     resetImageReady, // 重置图片就绪状态的方法
     imageWidth: rawImageWidth, // 获取同步的图片宽度
@@ -1761,7 +1786,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         : `缩放: ${Math.round(scale * 100)}%`;
   const windowToolTooltip = isWindowControlPendingOriginal
     ? '预览图加载中，原图就绪后可调整窗宽窗位'
-    : '窗宽调整';
+    : '窗位窗宽（框选焊缝增强 / 参数调优）';
 
   // 防止切换文件瞬间闪烁：强制标记状态重置 Ref
   // 该 Ref 在切换文件时立即设为 true，只有当 imageReady 真正变回 false 后才设为 false
@@ -2284,6 +2309,19 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
   // --- 鼠标按下 ---
   const handleMouseDownWrapper = (e: React.MouseEvent<HTMLDivElement>) => {
+    // 任意工具模式下按住鼠标右键均可拖动图片
+    if (e.button === 2) {
+      e.preventDefault();
+      e.stopPropagation();
+      setIsPanning(true);
+      setPanStart({
+        x: e.clientX - position.x,
+        y: e.clientY - position.y,
+      });
+      return;
+    }
+    if (e.button !== 0) return;
+
     const isPanMode = isSpacePressed || activeTool === 'pan';
 
     if (isSelectingNormalizedSnrPoints && !isSpacePressed && activeTool === 'pan') {
@@ -2461,6 +2499,14 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   const handleMouseMoveWrapper = (e: React.MouseEvent<HTMLDivElement>) => {
     handleMouseMoveTracker(e);
 
+    if (isPanning) {
+      setPosition({
+        x: e.clientX - panStart.x,
+        y: e.clientY - panStart.y,
+      });
+      return;
+    }
+
     if (ocrTargetField !== null && ocrDrawStart) {
       const { x: cx, y: cy } = getImageCoordinates(e);
       setOcrDrawRect({
@@ -2611,6 +2657,11 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
 
   // --- 鼠标松开 ---
   const handleMouseUpWrapper = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isPanning) {
+      setIsPanning(false);
+      return;
+    }
+
     if (isSelectingDoubleWireResolutionPoints && activeTool === 'pan') {
       handleDoubleWireResolutionLineEnd(e);
       return;
@@ -2790,7 +2841,6 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   };
 
   const handleMouseLeaveWrapper = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (isPanning) setIsPanning(false);
     if (activeTool === 'setOrigin') setIsSettingOrigin(false);
     if (activeTool === 'positionSize' && positionSizeType === 'positioning') setIsSettingPositioning(false);
     if (isDrawingDoubleWireResolutionLine) {
@@ -4902,7 +4952,26 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
           {/* 图片视口 */}
           <div
             ref={setCanvasContainer}
-            style={{ position: 'relative', overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+            onContextMenu={(e) => e.preventDefault()}
+            onMouseDown={(e) => {
+              if (e.button === 2 && selectedFile) {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsPanning(true);
+                setPanStart({
+                  x: e.clientX - position.x,
+                  y: e.clientY - position.y,
+                });
+              }
+            }}
+            style={{
+              position: 'relative',
+              overflow: 'hidden',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: isPanning ? 'grabbing' : undefined,
+            }}
           >
             {selectedFile ? (
               <div
@@ -6006,6 +6075,31 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
             </div>
           )}
 
+          {/* 窗位窗宽：算法参数调优悬浮面板 */}
+          {activeTool === 'windowing' && (
+            <div style={{
+              position: 'absolute',
+              left: '32px',
+              top: '32px',
+              bottom: '16px',
+              zIndex: 300,
+              pointerEvents: 'none',
+              display: 'flex',
+              alignItems: 'flex-start',
+            }}>
+              <WindowEnhancePanel
+                params={enhanceParams}
+                isEnhanced={isWindowEnhanced}
+                isEnhancing={isWindowEnhancing}
+                disabled={isWindowControlPendingOriginal}
+                onChangeParams={updateEnhanceParams}
+                onAutoDetect={triggerAutoWeldEnhance}
+                onReset={resetEnhanceParams}
+                onClose={() => setActiveTool('pan')}
+              />
+            </div>
+          )}
+
         </div>
 
         {/* 窗宽窗位 Slider 控制条（独立占位，不压盖图片底部） */}
@@ -6048,17 +6142,25 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
             </div>
             <Tooltip
               getPopupContainer={() => editorContainerRef.current || document.body}
-              title="窗宽调整工具框选焊缝后生效。颗粒感重的底片可选强降噪"
+              title="窗位窗宽工具框选焊缝后生效；点击顶部窗位窗宽按钮可微调全部 MUSICA+ 参数"
             >
               <Segmented
                 size="small"
                 value={enhancePreset}
-                onChange={(val) => setEnhancePreset(val as 'balanced' | 'lowNoise')}
+                onChange={(val) => setEnhancePreset(val as 'balanced' | 'lowNoise' | 'custom')}
                 disabled={isWindowControlPendingOriginal}
-                options={[
-                  { label: '标准', value: 'balanced' },
-                  { label: '强降噪', value: 'lowNoise' },
-                ]}
+                options={
+                  enhancePreset === 'custom'
+                    ? [
+                        { label: '标准', value: 'balanced' },
+                        { label: '强降噪', value: 'lowNoise' },
+                        { label: '自定义', value: 'custom' },
+                      ]
+                    : [
+                        { label: '标准', value: 'balanced' },
+                        { label: '强降噪', value: 'lowNoise' },
+                      ]
+                }
               />
             </Tooltip>
             <div style={{ color: isWindowControlPendingOriginal ? '#faad14' : '#8c8c8c', fontSize: '12px', marginLeft: '8px', whiteSpace: 'nowrap' }}>

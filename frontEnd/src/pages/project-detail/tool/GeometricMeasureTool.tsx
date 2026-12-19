@@ -86,6 +86,7 @@ const GeometricMeasureTool: React.FC<GeometricMeasureToolProps> = ({
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     const point = getCoordinate(e);

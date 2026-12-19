@@ -1,4 +1,4 @@
-import type { RoiRect, ValueRange, WeldEnhancePreset } from './weldEnhance';
+import type { MusicaParams, RoiRect, ValueRange, WeldEnhancePreset } from './weldEnhance';
 
 /** 主线程 → 增强 Worker */
 export type WeldEnhanceRequest =
@@ -19,11 +19,12 @@ export type WeldEnhanceRequest =
       imageId: number;
       /** preview：长边 ≤900px 的降采样缓冲，用于拖动中实时响应；full：全分辨率 */
       mode: 'preview' | 'full';
-      /** 原图像素坐标 */
-      roi: RoiRect;
+      /** 原图像素坐标；null 时 Worker 自动定位焊缝 */
+      roi: RoiRect | null;
       wlOffsetPct: number;
       wwScale: number;
-      preset: WeldEnhancePreset;
+      params: MusicaParams;
+      preset?: WeldEnhancePreset;
     };
 
 /** 增强 Worker → 主线程 */

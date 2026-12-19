@@ -10,8 +10,12 @@ import {
   type ImageStats,
 } from '@/utils/highBitImage';
 import {
+  autoDetectWeldRoi,
+  getPresetParams,
   inferValueRange,
+  MUSICA_DEFAULT_PARAMS,
   windowToAdjust,
+  type MusicaParams,
   type RoiRect,
   type ValueRange,
   type WeldEnhancePreset,
@@ -33,7 +37,7 @@ interface UseWindowLevelToolProps {
 type EnhanceMode = 'preview' | 'full';
 
 /** 滑块微调停止多久后计算全分辨率结果（毫秒） */
-const FULL_RES_ADJUST_DELAY = 300;
+const FULL_RES_ADJUST_DELAY = 250;
 
 /** 当前生效的 ROI 融合增强（ROI 为原图像素坐标）。 */
 interface ActiveEnhancement {
@@ -129,9 +133,11 @@ export const useWindowLevelTool = ({ activeTool, scale, imageFile, rotation = 0,
   const enhanceRef = useRef<ActiveEnhancement | null>(null);
   const [isEnhanced, setIsEnhanced] = useState(false);
   const [isEnhancing, setIsEnhancing] = useState(false);
-  // 增强预设：标准（weld_balanced）/ 强降噪（weld_low_noise，颗粒粗的底片）
+  // 增强预设与完整 MUSICA+ 可调参数
   const [enhancePreset, setEnhancePresetState] = useState<WeldEnhancePreset>('balanced');
   const enhancePresetRef = useRef<WeldEnhancePreset>('balanced');
+  const [enhanceParams, setEnhanceParamsState] = useState<MusicaParams>(() => ({ ...MUSICA_DEFAULT_PARAMS }));
+  const enhanceParamsRef = useRef<MusicaParams>({ ...MUSICA_DEFAULT_PARAMS });
   // 请求序号：只渲染比已渲染结果更新、且不早于最近一次重置的结果
   const seqRef = useRef(0);
   const minAcceptSeqRef = useRef(1);
@@ -320,6 +326,7 @@ export const useWindowLevelTool = ({ activeTool, scale, imageFile, rotation = 0,
       roi: active.roi,
       wlOffsetPct: active.wlOffsetPct,
       wwScale: active.wwScale,
+      params: enhanceParamsRef.current,
       preset: enhancePresetRef.current,
     };
     worker.postMessage(msg);
@@ -362,7 +369,76 @@ export const useWindowLevelTool = ({ activeTool, scale, imageFile, rotation = 0,
   const setEnhancePreset = useCallback((preset: WeldEnhancePreset) => {
     enhancePresetRef.current = preset;
     setEnhancePresetState(preset);
+    if (preset !== 'custom') {
+      const nextParams = getPresetParams(preset);
+      enhanceParamsRef.current = nextParams;
+      setEnhanceParamsState(nextParams);
+    }
     if (!enhanceRef.current) return;
+    measurementCanvasRef.current = null;
+    if (fullAdjustTimerRef.current !== null) {
+      window.clearTimeout(fullAdjustTimerRef.current);
+      fullAdjustTimerRef.current = null;
+    }
+    requestEnhance('preview');
+    requestEnhance('full');
+  }, [requestEnhance]);
+
+  /** 自动定位焊缝区域并立即触发 MUSICA+ 增强。 */
+  const triggerAutoWeldEnhance = useCallback(() => {
+    if (!rawGrayData || imageWidth === 0 || imageHeight === 0) return;
+    const stats = imageStatsRef.current;
+    const valueRange: ValueRange = inferValueRange(bitDepthRef.current, stats?.min ?? 0, stats?.max ?? 255);
+    const detected = autoDetectWeldRoi({ data: rawGrayData, width: imageWidth, height: imageHeight }, valueRange);
+    enhanceRef.current = { roi: detected, rawLo: null, rawHi: null, wlOffsetPct: 0, wwScale: 1 };
+    measurementCanvasRef.current = null;
+    if (fullAdjustTimerRef.current !== null) {
+      window.clearTimeout(fullAdjustTimerRef.current);
+      fullAdjustTimerRef.current = null;
+    }
+    if (requestEnhance('preview') && requestEnhance('full')) {
+      setIsEnhanced(true);
+    }
+  }, [rawGrayData, imageWidth, imageHeight, requestEnhance]);
+
+  /** 实时更新任意一项或多项 MUSICA+ 参数（未框选时自动定位焊缝生效）。 */
+  const updateEnhanceParams = useCallback((patch: Partial<MusicaParams>) => {
+    const nextParams: MusicaParams = { ...enhanceParamsRef.current, ...patch };
+    enhanceParamsRef.current = nextParams;
+    setEnhanceParamsState(nextParams);
+    enhancePresetRef.current = 'custom';
+    setEnhancePresetState('custom');
+
+    if (!rawGrayData || imageWidth === 0 || imageHeight === 0) return;
+    if (!enhanceRef.current) {
+      const stats = imageStatsRef.current;
+      const valueRange: ValueRange = inferValueRange(bitDepthRef.current, stats?.min ?? 0, stats?.max ?? 255);
+      const detected = autoDetectWeldRoi({ data: rawGrayData, width: imageWidth, height: imageHeight }, valueRange);
+      enhanceRef.current = { roi: detected, rawLo: null, rawHi: null, wlOffsetPct: 0, wwScale: 1 };
+      setIsEnhanced(true);
+    }
+    measurementCanvasRef.current = null;
+
+    setIsEnhancing(false);
+    requestEnhance('preview');
+    if (fullAdjustTimerRef.current !== null) window.clearTimeout(fullAdjustTimerRef.current);
+    fullAdjustTimerRef.current = window.setTimeout(() => {
+      fullAdjustTimerRef.current = null;
+      requestEnhance('full');
+    }, FULL_RES_ADJUST_DELAY);
+  }, [rawGrayData, imageWidth, imageHeight, requestEnhance]);
+
+  /** 恢复 MUSICA+ 默认参数；若已有增强则立即重算。 */
+  const resetEnhanceParams = useCallback(() => {
+    const defaults: MusicaParams = { ...MUSICA_DEFAULT_PARAMS };
+    enhanceParamsRef.current = defaults;
+    setEnhanceParamsState(defaults);
+    enhancePresetRef.current = 'balanced';
+    setEnhancePresetState('balanced');
+    if (!enhanceRef.current) return;
+    enhanceRef.current.wlOffsetPct = 0;
+    enhanceRef.current.wwScale = 1;
+    measurementCanvasRef.current = null;
     if (fullAdjustTimerRef.current !== null) {
       window.clearTimeout(fullAdjustTimerRef.current);
       fullAdjustTimerRef.current = null;
@@ -598,7 +674,7 @@ export const useWindowLevelTool = ({ activeTool, scale, imageFile, rotation = 0,
   }, [rotation, flipH, flipV, scale]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    if (activeTool !== 'windowing') return;
+    if (e.button !== 0 || activeTool !== 'windowing') return;
 
     e.preventDefault();
     e.stopPropagation();
@@ -686,5 +762,9 @@ export const useWindowLevelTool = ({ activeTool, scale, imageFile, rotation = 0,
     getMeasurementCanvas,
     enhancePreset,
     setEnhancePreset,
+    enhanceParams,
+    updateEnhanceParams,
+    resetEnhanceParams,
+    triggerAutoWeldEnhance,
   };
 };
