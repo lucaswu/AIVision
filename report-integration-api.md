@@ -201,7 +201,7 @@
 | IQISensitivity | 像质计灵敏度 |
 | NormalizedSnr | 归一化信噪比 |
 | FilmPixelValue / Resolution / Specification / InspectionDate | 底片像素值、分辨率、规格、检测日期 |
-| QualityLevel | 质量等级 |
+| QualityLevel | 底片质量等级；系统不自动评定，没有人工评定时为空 |
 | EvaluationResult | 综合评定结果 |
 | Remark | 整片备注 |
 | Defects | 缺陷列表，见下表 |
@@ -215,7 +215,7 @@
 | DefectLocation | 缺陷位置 |
 | DefectBBox | 缺陷外接矩形 `[x1, y1, x2, y2]`，原图像素坐标；没有几何信息时为 `null` |
 | DefectSize | 缺陷尺寸 |
-| DefectLevel | 单个缺陷分级 |
+| DefectLevel | 单个缺陷分级；裂纹、未熔合自动返回"四级"，其余由人工评定，未评定时为空 |
 | Remark | 缺陷备注 |
 
 ### 3.4 字段业务说明
@@ -240,8 +240,7 @@
 
 5. **综合评定结果 (EvaluationResult)**
    - 有人工评定结果时，返回人工结果。
-   - 人工已确认但没有填写评定结果时，返回"合格"。
-   - 其余情况：检测已完成返回"待评定"，否则返回"检测中"。
+   - 没有人工评定结果时（包括人工已确认但没填结论）：检测已完成返回"待评定"，否则返回"检测中"。
 
 ---
 

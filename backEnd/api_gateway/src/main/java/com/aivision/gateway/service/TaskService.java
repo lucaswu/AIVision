@@ -296,11 +296,9 @@ public class TaskService {
         item.setNormalizedSnr(tf.getNormalizedSnr());
         item.setQualityLevel(tf.getPlateQuality());
 
-        // 评定结果逻辑：优先取人工结果，没有则取 ReviewStatus，最后取 VisionStatus
-        if (tf.getManualResult() != null && !tf.getManualResult().isEmpty()) {
+        // 评定结果逻辑：有人工结论取人工结论；否则一律不替人下结论，仅返回处理状态
+        if (isManualConclusion(tf.getManualResult())) {
             item.setEvaluationResult(tf.getManualResult());
-        } else if (tf.getReviewStatus() == TaskFile.ReviewStatus.CONFIRMED) {
-            item.setEvaluationResult("合格"); // 默认确认即合格，需根据业务调整
         } else {
             item.setEvaluationResult(tf.getStatus() == TaskFile.Status.COMPLETED ? "待评定" : "检测中");
         }
@@ -344,6 +342,13 @@ public class TaskService {
         item.setDefects(defects);
 
         return item;
+    }
+
+    /** 审图保存会把整段推理结果 JSON 写进 manual_result，这类内容不是人工评定结论 */
+    private static boolean isManualConclusion(String manualResult) {
+        if (manualResult == null || manualResult.isBlank()) return false;
+        String trimmed = manualResult.trim();
+        return !trimmed.startsWith("{") && !trimmed.startsWith("[");
     }
 
     /**

@@ -90,6 +90,29 @@ class TaskServiceReportResultTest {
     }
 
     @Test
+    void reportResult_onlyReturnsRealManualConclusion() {
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(newTask(projectId)));
+        TaskFile json = newTaskFile("tf-1", "file-1");
+        json.setManualResult("{\"metadata\":{},\"results\":[]}");
+        json.setReviewStatus(TaskFile.ReviewStatus.CONFIRMED);
+        TaskFile manual = newTaskFile("tf-2", "file-2");
+        manual.setManualResult("不合格");
+        TaskFile empty = newTaskFile("tf-3", "file-3");
+        empty.setReviewStatus(TaskFile.ReviewStatus.CONFIRMED);
+        for (TaskFile tf : List.of(json, manual, empty)) {
+            tf.setWeldJoints(new ArrayList<>());
+            tf.setDefectRecords(new ArrayList<>());
+        }
+        when(taskFileRepository.findByTaskIdOrderByCreatedAtAsc(taskId)).thenReturn(List.of(json, manual, empty));
+        when(fileRepository.findByFileIdIn(anyList())).thenReturn(Collections.emptyList());
+
+        TaskReportResultResponse resp = taskService.getTaskReportResultByTask(taskId, projectId, ownerId);
+
+        assertEquals(List.of("待评定", "不合格", "待评定"),
+            resp.getReportItems().stream().map(ReportResultResponse.ReportItem::getEvaluationResult).toList());
+    }
+
+    @Test
     void reportResult_expandsByWeldJointAndKeepsUnassignedDefects() {
         when(taskRepository.findById(taskId)).thenReturn(Optional.of(newTask(projectId)));
 

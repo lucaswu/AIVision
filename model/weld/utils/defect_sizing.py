@@ -77,13 +77,75 @@ def feret_diameter(polygon: Sequence[Sequence[float]]) -> float:
     return best
 
 
+def _is_axis_aligned_rect(pts: Sequence[Tuple[float, float]]) -> bool:
+    if len(pts) != 4:
+        return False
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return all(
+        min(abs(x - min(xs)), abs(x - max(xs))) < 1e-6
+        and min(abs(y - min(ys)), abs(y - max(ys))) < 1e-6
+        for x, y in pts
+    )
+
+
+def min_area_rect_sides(polygon: Sequence[Sequence[float]]) -> Optional[Tuple[float, float]]:
+    """分割轮廓最小外接矩形的 (长边, 短边) 像素；轮廓无效或本身就是水平矩形框时返回 None。
+
+    轮廓点落在像素中心，边长比实际占用像素少 1，故两边各补 1px，避免细小缺陷长宽比偏大。
+    """
+    pts = [(float(p[0]), float(p[1])) for p in polygon if isinstance(p, (list, tuple)) and len(p) >= 2]
+    if len(pts) < 3 or _is_axis_aligned_rect(pts):
+        return None
+    best: Optional[Tuple[float, float]] = None
+    # 最小外接矩形必有一边与凸包的某条边共线，逐边枚举即可
+    hull = _convex_hull(pts)
+    if len(hull) < 3:
+        return None
+    for i, (x0, y0) in enumerate(hull):
+        x1, y1 = hull[(i + 1) % len(hull)]
+        length = math.hypot(x1 - x0, y1 - y0)
+        ux, uy = (x1 - x0) / length, (y1 - y0) / length
+        along = [x * ux + y * uy for x, y in hull]
+        across = [y * ux - x * uy for x, y in hull]
+        a = max(along) - min(along)
+        b = max(across) - min(across)
+        if best is None or a * b < best[0] * best[1]:
+            best = (a, b)
+    assert best is not None
+    return max(best) + 1.0, min(best) + 1.0
+
+
+def _convex_hull(points: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    pts = sorted(set(points))
+    if len(pts) < 3:
+        return pts
+
+    def half(seq: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        out: List[Tuple[float, float]] = []
+        for p in seq:
+            while len(out) >= 2 and (
+                (out[-1][0] - out[-2][0]) * (p[1] - out[-2][1])
+                - (out[-1][1] - out[-2][1]) * (p[0] - out[-2][0])
+            ) <= 0:
+                out.pop()
+            out.append(p)
+        return out[:-1]
+
+    return half(pts) + half(pts[::-1])
+
+
 def defect_dimensions_px(
     bbox: Sequence[float], polygon: Optional[Sequence[Sequence[float]]] = None
 ) -> Tuple[float, float, float]:
     """返回 (长边像素, 短边像素, 长宽比 aspect_ratio)。
 
     NB/T 47013.2-2015 3.6/3.7：长宽比 <= 3 为圆形缺陷，> 3 为条形缺陷。
+    有分割轮廓时按最小外接矩形计算，避免斜向条形缺陷因水平外接框接近正方形而误判为圆形。
     """
+    sides = min_area_rect_sides(polygon) if polygon else None
+    if sides is not None:
+        return sides[0], sides[1], sides[0] / sides[1]
     w = max(0.0, float(bbox[2]) - float(bbox[0]))
     h = max(0.0, float(bbox[3]) - float(bbox[1]))
     major = max(w, h)
@@ -161,7 +223,7 @@ def apply_standard_defect_sizing(
                     if eff_px_mm is not None:
                         pts = round_points_table12(d_px * eff_px_mm)
                         det["points"] = pts
-                        det["size"] = f"{pts}点"
+                        det["size"] = f"{d_px * eff_px_mm:.2f}mm / {pts}点"
                     else:
                         det["points"] = None
                         det["size"] = f"{d_px:.2f}px"

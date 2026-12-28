@@ -1,6 +1,7 @@
 import type { DefectRecord } from "../../../utils/data";
 import {
   calculateStandardDefectSize,
+  getAutoGrade,
   isAutoCalculatedSize,
   isLegacyAreaSize,
 } from "./defectStandardSizing";
@@ -225,7 +226,7 @@ export function hydrateDefectRecords({
       _positionClock:
         parsedPosition.mode === "auto" ? clockPosition : parsedPosition.clock,
       size,
-      quality: defectRecord.Grade || "",
+      quality: defectRecord.Grade || getAutoGrade(defectLabel),
       remark: defectRecord.Remark || "",
       weldJointId: defectRecord.WeldJointId || undefined,
       defectRecordId: defectRecord.DefectRecordId,

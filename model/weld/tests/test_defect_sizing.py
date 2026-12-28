@@ -87,11 +87,11 @@ class DefectSizingTest(unittest.TestCase):
 
         self.assertEqual(dets_cal[0]["class_name"], "圆形缺陷")
         self.assertEqual(dets_cal[0]["points"], 2)
-        self.assertEqual(dets_cal[0]["size"], "2点")
+        self.assertEqual(dets_cal[0]["size"], "1.01mm / 2点")
 
         self.assertEqual(dets_cal[1]["class_name"], "圆形缺陷")
         self.assertEqual(dets_cal[1]["points"], 1)
-        self.assertEqual(dets_cal[1]["size"], "1点")
+        self.assertEqual(dets_cal[1]["size"], "0.25mm / 1点")
 
     def test_reclassify_round_with_aspect_gt_3_to_strip_and_compute_px_length(self):
         rois = [
@@ -111,6 +111,28 @@ class DefectSizingTest(unittest.TestCase):
         self.assertIsNone(defect["points"])
         self.assertEqual(defect["length_px"], 100.0)
         self.assertEqual(defect["size"], "100.00px")
+
+    def test_tilted_polygon_uses_min_area_rect_for_aspect(self):
+        def tilted(length, width, deg=45.0):
+            c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+            corners = [(0, 0), (length, 0), (length, width), (0, width)]
+            poly = [[100 + x * c - y * s, 100 + x * s + y * c] for x, y in corners]
+            xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+            return {"class_name": "条形缺陷", "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                    "polygon": poly, "confidence": 0.9}
+
+        strip, round_ = tilted(99, 9), tilted(27, 9)
+        bbox_only = {k: v for k, v in tilted(99, 9).items() if k != "polygon"}
+        apply_standard_defect_sizing([{"defects": [strip, round_, bbox_only]}])
+
+        # 水平外接框接近正方形，但实际长宽比 100:10，应保持条形
+        self.assertEqual(strip["class_name"], "条形缺陷")
+        self.assertEqual(strip["aspect_ratio"], 10.0)
+        self.assertEqual(strip["size"], f"{math.hypot(99, 9):.2f}px")
+        self.assertEqual(round_["class_name"], "圆形缺陷")
+        self.assertEqual(round_["aspect_ratio"], 2.8)
+        # 检测模式只有水平框，无法还原倾斜方向，沿用外接框长宽比
+        self.assertEqual(bbox_only["class_name"], "圆形缺陷")
 
     def test_crack_keeps_class_and_uses_diagonal_and_polygon_feret(self):
         rois = [

@@ -456,8 +456,11 @@ public class TaskProcessServiceTest {
         when(defectTypeRepository.findByNameContaining("裂纹"))
             .thenReturn(Optional.of(new DefectType("crack", "裂纹(A)", "#ff4d4f", 1)));
 
+        when(defectTypeRepository.findByNameContaining("未熔合"))
+            .thenReturn(Optional.of(new DefectType("lack_fusion", "未熔合(B)", "#eb2f96", 2)));
+
         String transformedVisionResult = "{"
-            + "\"metadata\":{},"
+            + "\"metadata\":{\"suggested_quality_level\":\"III\"},"
             + "\"results\":["
             // 未传 size 时应触发长宽比复核：100x20 圆形 -> 条形缺陷, 100.00px
             + "{\"strName\":\"圆形缺陷\",\"vvContour\":[[0,0],[100,0],[100,20],[0,20]]},"
@@ -466,7 +469,10 @@ public class TaskProcessServiceTest {
             // 裂纹按对角线 sqrt(30^2+40^2)=50.00px
             + "{\"strName\":\"裂纹\",\"vvContour\":[[0,0],[30,0],[30,40],[0,40]]},"
             // 已有 Python 预计算 size 时直接透传
-            + "{\"strName\":\"圆形缺陷\",\"size\":\"60.00px\",\"vvContour\":[[0,0],[60,0],[60,60],[0,60]]}"
+            + "{\"strName\":\"圆形缺陷\",\"size\":\"60.00px\",\"vvContour\":[[0,0],[60,0],[60,60],[0,60]]},"
+            // 斜 45 度的细长轮廓：水平外接框近似正方形，按最小外接矩形应为条形，并保留轮廓
+            + "{\"strName\":\"夹渣\",\"vvContour\":[[7,0],[77,70],[70,77],[0,7]]},"
+            + "{\"strName\":\"未熔合\",\"vvContour\":[[0,0],[50,0],[50,10],[0,10]]}"
             + "]}";
 
         when(aiServiceClient.runBatchInference(anyList(), anyString(), any(), any(), any())).thenAnswer(inv -> {
@@ -484,7 +490,7 @@ public class TaskProcessServiceTest {
 
         taskProcessService.processTaskAsync(taskId);
 
-        assertEquals(4, savedRecords.size());
+        assertEquals(6, savedRecords.size());
         assertEquals("条形缺陷(D)", savedRecords.get(0).getDefectName());
         assertEquals("100.00px", savedRecords.get(0).getSize());
 
@@ -496,5 +502,19 @@ public class TaskProcessServiceTest {
 
         assertEquals("圆形缺陷(E)", savedRecords.get(3).getDefectName());
         assertEquals("60.00px", savedRecords.get(3).getSize());
+
+        assertEquals("条形缺陷(D)", savedRecords.get(4).getDefectName());
+        assertTrue(savedRecords.get(4).getGeometry().contains("\"polygon\""));
+        assertEquals(List.of(0.0, 0.0, 77.0, 77.0),
+            TaskService.geometryToBBox(savedRecords.get(4).getGeometry()));
+        assertTrue(savedRecords.get(0).getGeometry().contains("\"rect\""));
+
+        // 只有裂纹、未熔合自动判Ⅳ级，其余留空待人工评定；不再按缺陷数量写底片等级
+        assertNull(savedRecords.get(0).getGrade());
+        assertNull(savedRecords.get(1).getGrade());
+        assertEquals("四级", savedRecords.get(2).getGrade());
+        assertNull(savedRecords.get(4).getGrade());
+        assertEquals("四级", savedRecords.get(5).getGrade());
+        assertNull(taskFile.getPlateQuality());
     }
 }

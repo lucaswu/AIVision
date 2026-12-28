@@ -573,7 +573,6 @@ public class AiServiceClient {
             }
             
             metadata.put("total_defects", String.valueOf(totalDefects));
-            metadata.put("suggested_quality_level", totalDefects > 0 ? "III" : "I");
             
             // 提取矫正信息（如果 Python 结果包含 correction 字段）
             JsonNode correction = pythonResult.path("correction");

@@ -95,6 +95,8 @@ import {
 } from "./imageEditorDefectHydration";
 import {
   calculateStandardDefectSize,
+  getAutoGrade,
+  resolveGradeAfterLabelChange,
   isAutoCalculatedSize,
   isLegacyAreaSize,
   type StandardSizingGeometry,
@@ -3066,7 +3068,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
     const defaultExtra = {
       position: '',
       size: '',
-      quality: '',
+      quality: getAutoGrade(label), // 裂纹、未熔合按标准直接判Ⅳ级，其余人工评定
       remark: '',
       // 优先使用弹窗选定焊口，其次自动归属当前选中的具体焊口，单焊口时自动归入该焊口
       weldJointId: resolveNewDefectWeldJointId(selectedWeldFilter, weldJoints, selectedLabelWeldJointId),
@@ -3729,6 +3731,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
         if (match) {
           newArr[index].color = match.color;
         }
+        newArr[index].quality = resolveGradeAfterLabelChange(
+          newArr[index].label, String(value || ''), newArr[index].quality
+        );
         if (isAutoCalculatedSize(newArr[index].size)) {
           const item = newArr[index];
           newArr[index].size = calculateStandardDefectSize({
@@ -3753,6 +3758,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       if (field === 'label') {
         const match = DEFECT_TYPES.find(d => d.name === value);
         if (match) newArr[index].color = match.color;
+        newArr[index].quality = resolveGradeAfterLabelChange(
+          newArr[index].label, String(value || ''), newArr[index].quality
+        );
         if (isAutoCalculatedSize(newArr[index].size)) {
           newArr[index].size = calculateStandardDefectSize({
             geometry: { type: 'polygon', points: newArr[index].points },
@@ -3776,6 +3784,9 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
       if (field === 'label') {
         const match = DEFECT_TYPES.find(d => d.name === value);
         if (match) newArr[index].color = match.color;
+        newArr[index].quality = resolveGradeAfterLabelChange(
+          newArr[index].label, String(value || ''), newArr[index].quality
+        );
         if (isAutoCalculatedSize(newArr[index].size)) {
           const item = newArr[index];
           newArr[index].size = calculateStandardDefectSize({

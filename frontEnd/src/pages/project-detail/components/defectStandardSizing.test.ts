@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   calculateStandardDefectSize,
   computeRoundPointsTable12,
+  getAutoGrade,
   isAutoCalculatedSize,
   isLegacyAreaSize,
+  resolveGradeAfterLabelChange,
 } from "./defectStandardSizing";
 
 describe("defectStandardSizing", () => {
@@ -100,7 +102,7 @@ describe("defectStandardSizing", () => {
         pixelRatio: 0.1,
         hasPixelCalibration: true,
       })
-    ).toBe("6点");
+    ).toBe("4.00mm / 6点");
   });
 
   it("distinguishes auto-calculated sizes and legacy areas from manual text", () => {
@@ -112,8 +114,28 @@ describe("defectStandardSizing", () => {
     expect(isAutoCalculatedSize("120.50px")).toBe(true);
     expect(isAutoCalculatedSize("12.50mm")).toBe(true);
     expect(isAutoCalculatedSize("3点")).toBe(true);
+    expect(isAutoCalculatedSize("2.50mm / 3点")).toBe(true);
     expect(isAutoCalculatedSize("15.40mm²")).toBe(true);
     expect(isAutoCalculatedSize("大于1/2T")).toBe(false);
     expect(isAutoCalculatedSize("约5mm")).toBe(false);
+  });
+
+  it("grades only cracks and lack of fusion automatically", () => {
+    for (const label of ["裂纹(A)", "crack", "未熔合(B)", "lack_fusion"]) {
+      expect(getAutoGrade(label)).toBe("四级");
+    }
+    for (const label of [
+      "未焊透(C)", "条形缺陷(D)", "圆形缺陷(E)", "咬边(F)", "内凹(G)", "其他(H)", "", undefined,
+    ]) {
+      expect(getAutoGrade(label)).toBe("");
+    }
+  });
+
+  it("updates the grade when the defect type changes without losing manual grades", () => {
+    expect(resolveGradeAfterLabelChange("圆形缺陷(E)", "裂纹(A)", "二级")).toBe("四级");
+    expect(resolveGradeAfterLabelChange("裂纹(A)", "圆形缺陷(E)", "四级")).toBe("");
+    expect(resolveGradeAfterLabelChange("裂纹(A)", "未熔合(B)", "四级")).toBe("四级");
+    expect(resolveGradeAfterLabelChange("圆形缺陷(E)", "条形缺陷(D)", "二级")).toBe("二级");
+    expect(resolveGradeAfterLabelChange("圆形缺陷(E)", "条形缺陷(D)", undefined)).toBe("");
   });
 });

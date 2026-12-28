@@ -269,7 +269,7 @@ erDiagram
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | vision_result | TEXT(JSON) | AI 原始检测结果，主要结构为 `{metadata:{...}, results:[{strName, vvContour, ...}]}` |
-| plate_quality | VARCHAR(50) | 底片质量评级，初值取自 `metadata.suggested_quality_level`，审核时可修改 |
+| plate_quality | VARCHAR(50) | 底片质量评级，推理不写入，由审核填写 |
 | correction_rotation | INTEGER | AI 判定的旋转角度：0 / 90 / 180 / -90，默认 0 |
 | correction_flip | BOOLEAN | AI 判定是否需要水平翻转，默认 false |
 | user_rotation | INTEGER | 用户手动设置的绝对旋转角度，NULL 表示未设置（AI 矫正失败时兜底） |

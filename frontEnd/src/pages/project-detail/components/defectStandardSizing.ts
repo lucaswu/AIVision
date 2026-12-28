@@ -45,6 +45,36 @@ export function isCrackDefectLabel(label?: string): boolean {
   return lower.includes("裂纹") || lower === "crack" || lower === "a_crack";
 }
 
+export function isLackOfFusionLabel(label?: string): boolean {
+  const lower = (label || "").trim().toLowerCase();
+  if (!lower) return false;
+  return lower.includes("未熔合") || lower === "lack_fusion" || lower === "b_unfused";
+}
+
+/** 与等级下拉框、缺陷记录 Grade 字段一致的Ⅳ级取值 */
+export const GRADE_LEVEL_IV = "四级";
+
+/**
+ * 仅凭缺陷性质即可判定的等级；其余缺陷依赖壁厚、材质、深度等数据，返回空字符串由人工评定。
+ * NB/T 47013.2-2015 第 6、7 章：Ⅰ、Ⅱ、Ⅲ级焊接接头内均不允许存在裂纹、未熔合，故为Ⅳ级。
+ */
+export function getAutoGrade(label?: string): string {
+  return isCrackDefectLabel(label) || isLackOfFusionLabel(label) ? GRADE_LEVEL_IV : "";
+}
+
+/** 修改缺陷类型后的等级：可自动判定则取判定值；由可判定类型改出时清掉自动等级，其余保留人工等级。 */
+export function resolveGradeAfterLabelChange(
+  previousLabel: string | undefined,
+  nextLabel: string,
+  currentGrade: string | undefined
+): string {
+  const nextAutoGrade = getAutoGrade(nextLabel);
+  if (nextAutoGrade) return nextAutoGrade;
+  const previousAutoGrade = getAutoGrade(previousLabel);
+  if (previousAutoGrade && currentGrade === previousAutoGrade) return "";
+  return currentGrade || "";
+}
+
 /**
  * NB/T 47013.2-2015 表 12 圆形缺陷长径换算点数（不计 0 点，<= 1.0mm 一律记 1 点）。
  */
@@ -118,7 +148,7 @@ export function isAutoCalculatedSize(size?: string): boolean {
   const trimmed = size.trim();
   return (
     /^\d+(?:\.\d+)?\s*(?:px|mm)$/i.test(trimmed) ||
-    /^\d+\s*点$/.test(trimmed)
+    /^(?:\d+(?:\.\d+)?\s*mm\s*\/\s*)?\d+\s*点$/i.test(trimmed)
   );
 }
 
@@ -146,8 +176,8 @@ export function calculateStandardDefectSize({
   }
 
   if (isRoundDefectLabel(label)) {
-    const points = computeRoundPointsTable12(lengthPx * pixelRatio);
-    return `${points}点`;
+    const diameterMm = lengthPx * pixelRatio;
+    return `${diameterMm.toFixed(2)}mm / ${computeRoundPointsTable12(diameterMm)}点`;
   }
 
   return `${(lengthPx * pixelRatio).toFixed(2)}mm`;

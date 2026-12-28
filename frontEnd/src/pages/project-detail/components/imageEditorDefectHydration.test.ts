@@ -164,7 +164,7 @@ describe("imageEditorDefectHydration", () => {
       color: "#f5222d",
       position: "人工位置",
       _positionMode: "manual",
-      size: "25点",
+      size: "10.00mm / 25点",
     });
 
     expect(result.polygons[0]).toMatchObject({
@@ -174,6 +174,33 @@ describe("imageEditorDefectHydration", () => {
       _positionMode: "auto",
       size: `${(Math.hypot(20, 20) * 0.5).toFixed(2)}mm`,
     });
+  });
+
+  it("fills the grade of cracks and lack of fusion only when it is empty", () => {
+    const record = (id: string, name: string, grade: string) => ({
+      DefectRecordId: id,
+      TaskFileId: "task-file-1",
+      DefectName: name,
+      Position: "",
+      Size: "",
+      Grade: grade,
+      Remark: "",
+      Geometry: JSON.stringify({ type: "rect", x: 0, y: 0, w: 30, h: 10 }),
+    });
+    const result = hydrateDefectRecords({
+      defectRecords: [
+        record("1", "裂纹(A)", ""),
+        record("2", "未熔合(B)", ""),
+        record("3", "圆形缺陷(E)", ""),
+        record("4", "裂纹(A)", "三级"),
+      ],
+      weldShapes: [],
+      originPoint: null,
+      pixelRatio: 0,
+      hasPixelCalibration: false,
+      defectTypes: [],
+    });
+    expect(result.rects.map((rect) => rect.quality)).toEqual(["四级", "四级", "", "三级"]);
   });
 
   it("shows pixel length for uncalibrated defects (including round) and preserves saved calibrated sizes", () => {

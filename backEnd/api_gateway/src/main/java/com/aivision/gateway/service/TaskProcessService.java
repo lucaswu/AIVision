@@ -222,9 +222,8 @@ public class TaskProcessService {
         tf.setVisionResult(res);
         try {
             JsonNode root = objectMapper.readTree(res);
-            if (root.has("metadata") && root.get("metadata").has("suggested_quality_level")) {
-                tf.setPlateQuality(root.get("metadata").get("suggested_quality_level").asText());
-            }
+            // 底片等级需按 NB/T 47013.2 结合壁厚、材质等评定，推理结果不足以给出；重跑时清掉旧值
+            tf.setPlateQuality(null);
             // 解析矫正信息（由 AiServiceClient.transformToAIVisionFormat() 嵌入到 metadata）
             JsonNode corrMeta = root.path("metadata");
             if (!corrMeta.isMissingNode()) {
@@ -604,9 +603,11 @@ public class TaskProcessService {
                             String precomputedSize = textOrNull(detection.path("size"));
                             String reviewedName = (precomputedSize != null)
                                 ? className
-                                : reclassifyRoundOrStripIfNeeded(className, bounds[2], bounds[3]);
+                                : reclassifyRoundOrStripIfNeeded(className, bounds[2], bounds[3], detection.path("polygon"));
                             String matchedDefectName = matchDefectTypeName(reviewedName);
-                            String geometryJson = convertBboxToGeometry(bboxNode);
+                            String geometryJson = isUsablePolygon(detection.path("polygon"))
+                                ? convertContourToGeometry(detection.path("polygon"))
+                                : convertBboxToGeometry(bboxNode);
 
                             if (geometryJson != null) {
                                 JsonNode polygonNode = detection.path("polygon");
@@ -623,7 +624,7 @@ public class TaskProcessService {
                                 record.setUpdatedAt(LocalDateTime.now());
                                 record.setPosition(null);
                                 record.setSize(computedSize);
-                                record.setGrade(null);
+                                record.setGrade(autoGrade(matchedDefectName));
                                 record.setRemark(null);
 
                                 defectRecords.add(record);
@@ -665,7 +666,7 @@ public class TaskProcessService {
                     String precomputedSize = textOrNull(defectItem.path("size"));
                     String reviewedName = (precomputedSize != null)
                         ? strName
-                        : reclassifyRoundOrStripIfNeeded(strName, bounds[2], bounds[3]);
+                        : reclassifyRoundOrStripIfNeeded(strName, bounds[2], bounds[3], vvContour);
                     String matchedDefectName = matchDefectTypeName(reviewedName);
                     String geometryJson = convertContourToGeometry(vvContour);
                     String computedSize = (precomputedSize != null)
@@ -678,6 +679,7 @@ public class TaskProcessService {
                     record.setDefectName(matchedDefectName);
                     record.setGeometry(geometryJson);
                     record.setSize(computedSize);
+                    record.setGrade(autoGrade(matchedDefectName));
                     record.setCreatedAt(LocalDateTime.now());
                     record.setUpdatedAt(LocalDateTime.now());
 
@@ -749,16 +751,119 @@ public class TaskProcessService {
         return lower.contains("裂纹") || "crack".equals(lower) || "a_crack".equals(lower);
     }
 
-    static String reclassifyRoundOrStripIfNeeded(String rawName, double w, double h) {
+    private static boolean isLackOfFusionAlias(String name) {
+        if (name == null) return false;
+        String lower = name.trim().toLowerCase(Locale.ROOT);
+        return lower.contains("未熔合") || "lack_fusion".equals(lower) || "b_unfused".equals(lower);
+    }
+
+    /**
+     * 仅凭缺陷性质即可判定的等级，取值与审图页等级下拉框一致。
+     * NB/T 47013.2-2015 第 6、7 章：Ⅰ~Ⅲ级接头均不允许裂纹、未熔合，故为Ⅳ级；其余缺陷返回 null，由人工评定。
+     */
+    static String autoGrade(String defectName) {
+        return isCrackAlias(defectName) || isLackOfFusionAlias(defectName) ? "四级" : null;
+    }
+
+    /** 真实分割轮廓（至少 3 点，且不是由 bbox 转成的水平矩形） */
+    private static boolean isUsablePolygon(JsonNode polygonNode) {
+        return polygonNode != null && polygonNode.isArray() && polygonNode.size() >= 3
+            && !isAxisAlignedRectContour(polygonNode);
+    }
+
+    /**
+     * 圆形/条形长宽比复核（NB/T 47013.2-2015 3.6/3.7）。有分割轮廓时按最小外接矩形计算，
+     * 避免斜向条形缺陷因水平外接框接近正方形而误判为圆形。
+     */
+    static String reclassifyRoundOrStripIfNeeded(String rawName, double w, double h, JsonNode polygonNode) {
         if (!isRoundAlias(rawName) && !isStripAlias(rawName)) {
             return rawName;
         }
         double major = Math.max(w, h);
         double minor = Math.max(Math.min(w, h), 1.0);
+        double[] sides = isUsablePolygon(polygonNode) ? minAreaRectSides(polygonNode) : null;
+        if (sides != null) {
+            major = sides[0];
+            minor = sides[1];
+        }
         return (major / minor) <= 3.0 ? "圆形缺陷" : "条形缺陷";
     }
 
-    private static boolean isAxisAlignedRectContour(JsonNode polygonNode, double minW, double minH) {
+    /**
+     * 轮廓最小外接矩形的 {长边, 短边}。轮廓点落在像素中心，两边各补 1px；
+     * 算法与推理端 defect_sizing.min_area_rect_sides 一致。
+     */
+    private static double[] minAreaRectSides(JsonNode polygonNode) {
+        List<double[]> hull = convexHull(contourPoints(polygonNode));
+        if (hull.size() < 3) {
+            return null;
+        }
+        double[] best = null;
+        for (int i = 0; i < hull.size(); i++) {
+            double[] p = hull.get(i);
+            double[] q = hull.get((i + 1) % hull.size());
+            double len = Math.hypot(q[0] - p[0], q[1] - p[1]);
+            double ux = (q[0] - p[0]) / len;
+            double uy = (q[1] - p[1]) / len;
+            double minA = Double.MAX_VALUE, maxA = -Double.MAX_VALUE;
+            double minB = Double.MAX_VALUE, maxB = -Double.MAX_VALUE;
+            for (double[] v : hull) {
+                double a = v[0] * ux + v[1] * uy;
+                double b = v[1] * ux - v[0] * uy;
+                minA = Math.min(minA, a);
+                maxA = Math.max(maxA, a);
+                minB = Math.min(minB, b);
+                maxB = Math.max(maxB, b);
+            }
+            double along = maxA - minA;
+            double across = maxB - minB;
+            if (best == null || along * across < best[0] * best[1]) {
+                best = new double[]{along, across};
+            }
+        }
+        return new double[]{Math.max(best[0], best[1]) + 1.0, Math.min(best[0], best[1]) + 1.0};
+    }
+
+    private static List<double[]> contourPoints(JsonNode polygonNode) {
+        List<double[]> pts = new ArrayList<>();
+        for (JsonNode p : polygonNode) {
+            if (p.isArray() && p.size() >= 2) {
+                pts.add(new double[]{p.get(0).asDouble(), p.get(1).asDouble()});
+            }
+        }
+        return pts;
+    }
+
+    private static List<double[]> convexHull(List<double[]> points) {
+        List<double[]> pts = new ArrayList<>(points);
+        pts.sort((a, b) -> a[0] != b[0] ? Double.compare(a[0], b[0]) : Double.compare(a[1], b[1]));
+        List<double[]> hull = new ArrayList<>();
+        for (int pass = 0; pass < 2; pass++) {
+            int base = hull.size();
+            for (double[] p : pts) {
+                while (hull.size() >= base + 2) {
+                    double[] a = hull.get(hull.size() - 2);
+                    double[] b = hull.get(hull.size() - 1);
+                    if ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0) {
+                        break;
+                    }
+                    hull.remove(hull.size() - 1);
+                }
+                // 跳过重复点，避免出现零长度边
+                if (hull.size() > base && Arrays.equals(hull.get(hull.size() - 1), p)) {
+                    continue;
+                }
+                hull.add(p);
+            }
+            if (!hull.isEmpty()) {
+                hull.remove(hull.size() - 1);
+            }
+            Collections.reverse(pts);
+        }
+        return hull;
+    }
+
+    private static boolean isAxisAlignedRectContour(JsonNode polygonNode) {
         if (polygonNode == null || !polygonNode.isArray() || polygonNode.size() != 4) {
             return false;
         }
@@ -793,15 +898,10 @@ public class TaskProcessService {
         if (polygonNode == null || !polygonNode.isArray() || polygonNode.size() < 3) {
             return 0.0;
         }
-        if (isAxisAlignedRectContour(polygonNode, 0, 0)) {
+        if (isAxisAlignedRectContour(polygonNode)) {
             return 0.0;
         }
-        List<double[]> pts = new ArrayList<>();
-        for (JsonNode p : polygonNode) {
-            if (p.isArray() && p.size() >= 2) {
-                pts.add(new double[]{p.get(0).asDouble(), p.get(1).asDouble()});
-            }
-        }
+        List<double[]> pts = contourPoints(polygonNode);
         int n = pts.size();
         if (n < 2) {
             return 0.0;
@@ -858,16 +958,26 @@ public class TaskProcessService {
     }
     
     /**
-     * 将 vvContour 转换为前端支持的 rect 几何坐标 JSON
-     * 输入: [[x1,y1], [x2,y1], [x2,y2], [x1,y2]] 
-     * 输出: {"type": "rect", "x": x1, "y": y1, "w": width, "h": height}
+     * 将 vvContour 转换为前端支持的几何坐标 JSON
+     * 水平矩形（由 bbox 转来）: {"type": "rect", "x": x1, "y": y1, "w": width, "h": height}
+     * 分割轮廓: {"type": "polygon", "points": [{"x": x, "y": y}, ...]}，保留轮廓以便定标后按长径重算尺寸
      */
     private String convertContourToGeometry(JsonNode vvContour) {
         try {
             if (!vvContour.isArray() || vvContour.size() < 2) {
                 return null;
             }
-            
+
+            if (isUsablePolygon(vvContour)) {
+                List<Map<String, Double>> points = new ArrayList<>();
+                for (double[] p : contourPoints(vvContour)) {
+                    points.add(Map.of("x", p[0], "y", p[1]));
+                }
+                if (points.size() >= 3) {
+                    return objectMapper.writeValueAsString(Map.of("type", "polygon", "points", points));
+                }
+            }
+
             double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
             double maxX = Double.MIN_VALUE, maxY = Double.MIN_VALUE;
             
