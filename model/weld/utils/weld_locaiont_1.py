@@ -31,6 +31,26 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import cv2
 import numpy as np
 
+def _import_film_density():
+    if __package__:
+        from . import film_density as _fd
+        return _fd
+    try:
+        import utils.film_density as _fd
+        return _fd
+    except ImportError:
+        _fd_path = Path(__file__).resolve().parent / "film_density.py"
+        _spec = importlib.util.spec_from_file_location("utils_film_density", _fd_path)
+        _mod = importlib.util.module_from_spec(_spec)
+        assert _spec and _spec.loader
+        _spec.loader.exec_module(_mod)
+        return _mod
+
+
+_film_density = _import_film_density()
+summarize_density_patches = _film_density.summarize_density_patches
+to_negative_16bit_gray = _film_density.to_negative_16bit_gray
+
 
 # Default model weight path relative to the weld module root (model/weld/)
 _MODULE_DIR = Path(__file__).resolve().parent          # model/weld/utils/
@@ -341,10 +361,12 @@ def _get_density_sample_x_positions(width: int,
 def compute_grayscale_density_with_regions(image_bgr: np.ndarray,
                                            defect_position: Optional[Dict] = None,
                                            region_w: int = 20,
-                                           region_h: int = 50) -> Optional[Dict[str, Any]]:
+                                           region_h: int = 50,
+                                           *,
+                                           is_negative_16bit: bool = False) -> Optional[Dict[str, Any]]:
     """
-    Compute grayscale density (film density) for a linear weld image and return
-    the sampled regions.
+    Compute optical film density for a linear weld image on negative
+    (``65535 - raw``) grayscale values and return the sampled regions.
 
     Samples three 20x50 px regions near the left mark, image center, and right
     mark. Left/right x positions prefer location_1 model detections; missing
@@ -355,16 +377,22 @@ def compute_grayscale_density_with_regions(image_bgr: np.ndarray,
             uint16, float32 grayscale, or multi-channel image.
         region_w: Width of the sampling region in pixels (default 20).
         region_h: Height of the sampling region in pixels (default 50).
+        is_negative_16bit: Set True if ``image_bgr`` has already been converted
+            to the 16-bit negative domain (high value = high optical density).
 
     Returns:
-        A dict ``{"value": "min-max", "regions": [...]}``, or None if the
-        image is invalid or regions cannot be sampled. Region coordinates are
-        in the corrected image coordinate system used by the model output.
+        A dict ``{"value": "Dmin-Dmax", "gray_value": "gmin-gmax", "regions": [...],
+        "calibration": {...}}``, or None if the image is invalid or regions
+        cannot be sampled. Region coordinates are in the corrected image
+        coordinate system used by the model output.
     """
     if image_bgr is None or image_bgr.size == 0:
         return None
 
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if len(image_bgr.shape) == 3 else image_bgr
+    if is_negative_16bit:
+        gray = image_bgr if image_bgr.ndim == 2 else cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = to_negative_16bit_gray(image_bgr)
     h, w = gray.shape[:2]
 
     half_w = region_w // 2
@@ -399,24 +427,17 @@ def compute_grayscale_density_with_regions(image_bgr: np.ndarray,
                 ),
             })
 
-    if not patches:
-        return None
-
-    all_vals = np.concatenate([p.flatten() for p in patches])
-    g_min = int(np.min(all_vals))
-    g_max = int(np.max(all_vals))
-    return {
-        "value": f"{g_min}-{g_max}",
-        "regions": regions,
-    }
+    return summarize_density_patches(patches, regions)
 
 
 def compute_grayscale_density(image_bgr: np.ndarray,
                               defect_position: Optional[Dict] = None,
                               region_w: int = 20,
-                              region_h: int = 50) -> Optional[str]:
+                              region_h: int = 50,
+                              *,
+                              is_negative_16bit: bool = False) -> Optional[str]:
     """
-    Compute grayscale density (film density) for a linear weld image.
+    Compute optical film density for a linear weld image.
 
     Samples three 20x50 px regions near the left mark, image center, and right
     mark. Left/right x positions prefer location_1 model detections; missing
@@ -429,9 +450,11 @@ def compute_grayscale_density(image_bgr: np.ndarray,
             WeldDefectPositionDetector.predict().
         region_w: Width of the sampling region in pixels (default 20).
         region_h: Height of the sampling region in pixels (default 50).
+        is_negative_16bit: Set True if ``image_bgr`` has already been converted
+            to the 16-bit negative domain (high value = high optical density).
 
     Returns:
-        A string formatted as "min-max" (e.g. "38-210"), or None if
+        A string formatted as "Dmin-Dmax" (e.g. "2.64-3.81"), or None if
         the image is invalid or regions cannot be sampled.
     """
     detail = compute_grayscale_density_with_regions(
@@ -439,5 +462,6 @@ def compute_grayscale_density(image_bgr: np.ndarray,
         defect_position=defect_position,
         region_w=region_w,
         region_h=region_h,
+        is_negative_16bit=is_negative_16bit,
     )
     return detail.get("value") if detail else None

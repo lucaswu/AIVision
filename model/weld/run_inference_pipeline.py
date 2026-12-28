@@ -68,6 +68,7 @@ from utils.pipeline_utils import FontRenderer, load_image  # noqa: E402
 from utils import detection_pipeline as rfdet_pipeline  # noqa: E402
 from utils.defect_sizing import apply_standard_defect_sizing  # noqa: E402
 from utils.dicom_io import DICOM_EXTS, is_dicom_file, read_dicom, resolve_pixel_size_mm  # noqa: E402
+from utils.film_density import to_negative_16bit_gray  # noqa: E402
 from utils.weld_correction import WeldOrientationCorrector  # noqa: E402
 from utils.weld_locaiont_0 import WeldSeamLocator, DEFAULT_LOCATION_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc0  # noqa: E402
 from utils.weld_locaiont_1 import WeldDefectPositionDetector, DEFAULT_LOCATION1_MODEL_PATH, compute_grayscale_density_with_regions as compute_grayscale_loc1  # noqa: E402
@@ -275,16 +276,22 @@ def _invert_density_image(image: np.ndarray) -> np.ndarray:
 
 def _load_density_image(image_path: Path, correction_label: int) -> np.ndarray:
     """
-    Load the original source image for film-density measurement.
+    Load the original source image and convert it into the 16-bit negative
+    domain (``65535 - raw``) for calibrated film-density measurement.
 
-    Unlike the inference branch, this keeps the native precision (e.g. uint16 /
-    float32 DICOM values) and only applies polarity correction plus the same
-    orientation correction label so the sampling coordinates still line up with
-    weld_location / defect_position outputs.
+    Unlike the inference branch, this keeps native precision (e.g. uint16 /
+    float32 DICOM values) and applies bit-depth full-scale inversion (without
+    double-inverting MONOCHROME1 DICOM or shifting baseline via per-image
+    min/max) plus the same orientation correction label so sampling coordinates
+    remain aligned with weld_location / defect_position outputs.
     """
-    image, invert = _read_image_for_preprocessing(image_path)
-    if invert:
-        image = _invert_density_image(image)
+    image, invert, dicom_metadata = _read_image_with_metadata(image_path)
+    bits_stored = (dicom_metadata or {}).get("bits_stored") or None
+    image = to_negative_16bit_gray(
+        image,
+        already_inverted=invert,
+        bits_stored=bits_stored,
+    )
     if correction_label != 0:
         image = _apply_correction_label(image, correction_label)
     return image
@@ -599,28 +606,38 @@ class InferencePipelineRunner:
                     except Exception as iqi_exc:
                         print(f"[警告] IQI 推理失败 ({image_path.name}): {iqi_exc}")
 
-                # Compute grayscale density (film blackness) from the original source image.
-                # Detection still runs on the preprocessed 8-bit branch, but density sampling
-                # should use native high-bit data after applying the same correction label so
-                # coordinates remain aligned with weld_location keypoints.
+                # Compute optical film density from the negative (65535 - raw) source image.
+                # Detection still runs on the preprocessed 8-bit branch, while density sampling
+                # uses native high-bit negative values after applying the same correction label
+                # so coordinates remain aligned with weld_location keypoints.
                 grayscale_density: Optional[str] = None
                 grayscale_density_regions: List[Dict[str, Any]] = []
                 density_image = None
+                density_is_negative_16bit = True
                 try:
                     density_image = _load_density_image(image_path, label)
                 except Exception as density_exc:
                     print(f"[警告] 原始灰度图加载失败，回退使用推理图 ({image_path.name}): {density_exc}")
                     density_image = corrected_img
+                    density_is_negative_16bit = False
 
                 if density_image is not None:
                     try:
                         density_detail = None
                         if weld_location:
                             # B path detected: use ellipse/vertical clock positions
-                            density_detail = compute_grayscale_loc0(density_image, weld_location)
+                            density_detail = compute_grayscale_loc0(
+                                density_image,
+                                weld_location,
+                                is_negative_16bit=density_is_negative_16bit,
+                            )
                         if density_detail is None:
                             # Fallback to linear sampling (D path or no location detection)
-                            density_detail = compute_grayscale_loc1(density_image, defect_position)
+                            density_detail = compute_grayscale_loc1(
+                                density_image,
+                                defect_position,
+                                is_negative_16bit=density_is_negative_16bit,
+                            )
                         if density_detail is not None:
                             grayscale_density = density_detail.get("value")
                             grayscale_density_regions = density_detail.get("regions") or []
