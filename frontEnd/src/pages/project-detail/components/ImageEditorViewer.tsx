@@ -4412,48 +4412,6 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 <Input />
               </Form.Item>
             </Form.Item>
-            <Form.Item label="双丝分辨率" style={{ marginBottom: 0 }}>
-              <div style={{ display: 'flex', width: '100%' }}>
-                <Form.Item name="resolution" noStyle>
-                  <Input
-                    placeholder="手动选择后计算"
-                    readOnly
-                    style={{ flex: 1, minWidth: 0 }}
-                  />
-                </Form.Item>
-                <Button
-                  size="small"
-                  type={isSelectingDoubleWireResolutionPoints ? 'primary' : 'default'}
-                  loading={isComputingDoubleWireResolution}
-                  disabled={!selectedFile || !imageReady || ocrLoadingField !== null}
-                  onClick={handleDoubleWireResolutionSelectClick}
-                  style={{ marginLeft: 8, flexShrink: 0 }}
-                >
-                  {isSelectingDoubleWireResolutionPoints ? '选择中' : '手动选择'}
-                </Button>
-              </div>
-            </Form.Item>
-            <Form.Item label="归一化信噪比" style={{ marginBottom: 0 }}>
-              <div style={{ display: 'flex', width: '100%' }}>
-                <Form.Item name="normalizedSnr" noStyle>
-                  <Input
-                    placeholder="手动选择后计算"
-                    readOnly
-                    style={{ flex: 1, minWidth: 0 }}
-                  />
-                </Form.Item>
-                <Button
-                  size="small"
-                  type={isSelectingNormalizedSnrPoints ? 'primary' : 'default'}
-                  loading={isComputingNormalizedSnr}
-                  disabled={!selectedFile || !imageReady || ocrLoadingField !== null}
-                  onClick={handleNormalizedSnrSelectClick}
-                  style={{ marginLeft: 8, flexShrink: 0 }}
-                >
-                  {isSelectingNormalizedSnrPoints ? `${normalizedSnrPoints.length}/${NORMALIZED_SNR_POINT_COUNT}` : '手动选择'}
-                </Button>
-              </div>
-            </Form.Item>
             <Form.Item label="底片黑度" style={{ marginBottom: 0 }}>
               <div style={{ display: 'flex', width: '100%' }}>
                 <Form.Item noStyle shouldUpdate={(prevValues, currentValues) => prevValues.filmDensity !== currentValues.filmDensity}>
@@ -4493,6 +4451,48 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 <Form.Item name="filmDensity" hidden>
                   <Input />
                 </Form.Item>
+              </div>
+            </Form.Item>
+            <Form.Item label="归一化信噪比" style={{ marginBottom: 0 }}>
+              <div style={{ display: 'flex', width: '100%' }}>
+                <Form.Item name="normalizedSnr" noStyle>
+                  <Input
+                    placeholder="手动选择后计算"
+                    readOnly
+                    style={{ flex: 1, minWidth: 0 }}
+                  />
+                </Form.Item>
+                <Button
+                  size="small"
+                  type={isSelectingNormalizedSnrPoints ? 'primary' : 'default'}
+                  loading={isComputingNormalizedSnr}
+                  disabled={!selectedFile || !imageReady || ocrLoadingField !== null}
+                  onClick={handleNormalizedSnrSelectClick}
+                  style={{ marginLeft: 8, flexShrink: 0 }}
+                >
+                  {isSelectingNormalizedSnrPoints ? `${normalizedSnrPoints.length}/${NORMALIZED_SNR_POINT_COUNT}` : '手动选择'}
+                </Button>
+              </div>
+            </Form.Item>
+            <Form.Item label="双丝分辨率" style={{ marginBottom: 0 }}>
+              <div style={{ display: 'flex', width: '100%' }}>
+                <Form.Item name="resolution" noStyle>
+                  <Input
+                    placeholder="手动选择后计算"
+                    readOnly
+                    style={{ flex: 1, minWidth: 0 }}
+                  />
+                </Form.Item>
+                <Button
+                  size="small"
+                  type={isSelectingDoubleWireResolutionPoints ? 'primary' : 'default'}
+                  loading={isComputingDoubleWireResolution}
+                  disabled={!selectedFile || !imageReady || ocrLoadingField !== null}
+                  onClick={handleDoubleWireResolutionSelectClick}
+                  style={{ marginLeft: 8, flexShrink: 0 }}
+                >
+                  {isSelectingDoubleWireResolutionPoints ? '选择中' : '手动选择'}
+                </Button>
               </div>
             </Form.Item>
             <Form.Item label="像质计灵敏度" style={{ marginBottom: 0 }}>

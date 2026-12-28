@@ -611,6 +611,7 @@ class InferencePipelineRunner:
                 # uses native high-bit negative values after applying the same correction label
                 # so coordinates remain aligned with weld_location keypoints.
                 grayscale_density: Optional[str] = None
+                grayscale_pixel_value: Optional[str] = None
                 grayscale_density_regions: List[Dict[str, Any]] = []
                 density_image = None
                 density_is_negative_16bit = True
@@ -640,6 +641,7 @@ class InferencePipelineRunner:
                             )
                         if density_detail is not None:
                             grayscale_density = density_detail.get("value")
+                            grayscale_pixel_value = density_detail.get("gray_value")
                             grayscale_density_regions = density_detail.get("regions") or []
                     except Exception as gs_exc:
                         print(f"[警告] 灰度值计算失败 ({image_path.name}): {gs_exc}")
@@ -661,6 +663,7 @@ class InferencePipelineRunner:
                     "defect_position": defect_position,
                     "ocr": iqi_result,
                     "grayscale_density": grayscale_density,
+                    "grayscale_pixel_value": grayscale_pixel_value,
                     "grayscale_density_regions": grayscale_density_regions,
                     "file_pixel_spacing_mm": (dicom_metadata or {}).get("file_pixel_spacing_mm"),
                     "pixel_size_mm": pixel_size_mm,

@@ -215,4 +215,25 @@ class AiServiceClientTest {
         assertEquals("120.50px", root.path("results").get(1).path("size").asText());
         assertEquals(6.0, root.path("results").get(1).path("aspect_ratio").asDouble(), 1e-6);
     }
+
+    @Test
+    void runBatchInference_ShouldForwardGrayscaleDensityAndPixelValue() throws Exception {
+        String id = "task-11-b1";
+        statusSequence(id, "{\"status\":\"completed\",\"progress\":1,\"total\":1}");
+        when(restTemplate.getForEntity(eq(BASE + "/inference/" + id + "/result"), eq(String.class)))
+            .thenReturn(ResponseEntity.ok("{\"results\":[{\"image_path\":\"/app/data/files/p/a.dcm\","
+                + "\"width\":1000,\"height\":400,"
+                + "\"grayscale_density\":\"1.82-3.78\","
+                + "\"grayscale_pixel_value\":\"30618-62668\","
+                + "\"rois\":[]}]}"));
+
+        AiServiceClient.BatchInferenceResult result = client.runBatchInference(
+            List.of("/p/a.dcm"), id, null, null, null);
+
+        String a = result.getResults().get("/p/a.dcm");
+        assertNotNull(a);
+        var meta = mapper.readTree(a).path("metadata");
+        assertEquals("1.82-3.78", meta.path("grayscale_density").asText());
+        assertEquals("30618-62668", meta.path("grayscale_pixel_value").asText());
+    }
 }

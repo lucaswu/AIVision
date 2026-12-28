@@ -245,6 +245,11 @@ public class TaskProcessService {
                 if (grayscaleDensity != null && !grayscaleDensity.isBlank()) {
                     tf.setFilmDensity(grayscaleDensity);
                 }
+                // 解析负片采样区灰度区间（底片像素值），任务执行时始终用最新计算结果覆盖
+                String grayscalePixelValue = corrMeta.path("grayscale_pixel_value").asText(null);
+                if (grayscalePixelValue != null && !grayscalePixelValue.isBlank()) {
+                    tf.setFilmPixelValue(grayscalePixelValue);
+                }
             }
         } catch (Exception e) {
             logger.warn("解析建议评级失败: taskFileId={}, error={}", tf.getTaskFileId(), e.getMessage());

@@ -618,6 +618,14 @@ public class AiServiceClient {
                     metadata.put("grayscale_density", grayscaleDensity);
                 }
             }
+            // 提取负片采样区灰度区间（底片像素值，由推理流水线计算得出）
+            JsonNode grayscalePixelValueNode = pythonResult.path("grayscale_pixel_value");
+            if (!grayscalePixelValueNode.isMissingNode() && !grayscalePixelValueNode.isNull()) {
+                String grayscalePixelValue = grayscalePixelValueNode.asText(null);
+                if (grayscalePixelValue != null && !grayscalePixelValue.isBlank()) {
+                    metadata.put("grayscale_pixel_value", grayscalePixelValue);
+                }
+            }
             JsonNode grayscaleDensityRegions = pythonResult.path("grayscale_density_regions");
             if (grayscaleDensityRegions.isArray() && grayscaleDensityRegions.size() > 0) {
                 metadata.put("grayscale_density_regions", grayscaleDensityRegions);

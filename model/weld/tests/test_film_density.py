@@ -190,6 +190,7 @@ class WeldDensitySamplingTest(unittest.TestCase):
         self.assertIsNotNone(res_raw)
         self.assertEqual(res_raw["value"], res_neg["value"])
         self.assertEqual(res_raw["value"], "1.55-3.06")
+        self.assertEqual(res_raw["gray_value"], "24964-55104")
         self.assertEqual(len(res_raw["regions"]), 4)
         for key in ("x", "y", "w", "h", "bbox", "center_x", "center_y", "label", "source", "density", "gray_neg_median"):
             self.assertIn(key, res_raw["regions"][0])
