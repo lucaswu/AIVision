@@ -55,6 +55,14 @@ class PrepareImageInputsTest(unittest.TestCase):
         self.assertEqual(failures[0]["image_path"], str(bad))
         self.assertIn("无法读取图像", failures[0]["error"])
 
+    def test_iter_image_inputs_prepares_only_what_is_consumed(self):
+        paths = [self.root / f"{i}.png" for i in range(3)]
+        with mock.patch.object(rip, "_prepare_image_input", side_effect=lambda path, _root: path) as prepare:
+            inputs = rip.iter_image_inputs(paths, self.root / "prepared", [])
+            self.assertEqual(next(inputs), paths[0])
+            self.assertEqual(prepare.call_count, 1)
+            self.assertEqual(list(inputs), paths[1:])
+
     def test_write_failure_aborts_whole_batch(self):
         img = self.root / "a.png"
         cv2.imwrite(str(img), np.zeros((8, 8), dtype=np.uint8))

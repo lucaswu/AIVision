@@ -512,7 +512,7 @@ def _create_runtime_bundle(args: argparse.Namespace) -> Dict[str, Any]:
         iqi_inferencer=iqi_inferencer,
     )
 
-    return {
+    bundle = {
         "args": args,
         "runner": runner,
         "roi_detector": roi_detector,
@@ -522,6 +522,13 @@ def _create_runtime_bundle(args: argparse.Namespace) -> Dict[str, Any]:
         "detector": detector,
         "iqi_inferencer": iqi_inferencer,
     }
+
+    # 启动预热和模型热切换都经过这里：对外提供服务前先真实推理一次，
+    # 否则十几秒的首次推理初始化会全部压在用户的第一张底片上。
+    from utils.runtime_warmup import warm_up_bundle
+
+    warm_up_bundle(bundle)
+    return bundle
 
 
 def _get_or_create_runtime_bundle(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1617,16 +1624,20 @@ def _sync_run_inference_direct(request: InferenceRequest, lease: RuntimeLease | 
 
         image_paths = rip.collect_images(None, file_list_path, args.max_images)
         prepared_root = output_dir / "prepared_inputs"
-        image_inputs, prepare_failures = rip.prepare_image_inputs(image_paths, prepared_root, args.mode)
+        # 逐张预处理、逐张推理，第一张底片不必等整批转换完
+        prepare_failures: List[Dict[str, Any]] = []
+        image_inputs = rip.iter_image_inputs(image_paths, prepared_root, prepare_failures, args.mode)
         inference_tasks[task_id]["stage"] = "running"
-        _write_progress_file(output_dir, 0, len(image_inputs), None, "running")
-        print(f"[Task {task_id}] Progress updated: 0/{len(image_inputs)} stage=running")
+        _write_progress_file(output_dir, 0, len(image_paths), None, "running")
+        print(f"[Task {task_id}] Progress updated: 0/{len(image_paths)} stage=running")
 
         log_prefix = f"[Task {task_id}] "
         with redirect_stdout(_PrefixedStream(log_prefix, sys.stdout)), redirect_stderr(
             _PrefixedStream(log_prefix, sys.stderr)
         ):
-            results = runner.run(image_inputs) + prepare_failures
+            # prepare_failures 在 run() 消费迭代器的过程中填充，必须在 run() 返回后再合并
+            results = runner.run(image_inputs, total=len(image_paths))
+            results.extend(prepare_failures)
 
         results_path = output_dir / args.results_json
         with open(results_path, "w", encoding="utf-8") as f:

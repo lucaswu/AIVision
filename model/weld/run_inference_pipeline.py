@@ -52,7 +52,7 @@ from ultralytics import settings
 settings.update({'sync': False})
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 import cv2
 import numpy as np
 from tqdm import tqdm
@@ -191,20 +191,34 @@ def build_image_error_result(image_path: Path, exc: BaseException, mode: Optiona
     }
 
 
-def prepare_image_inputs(
-    image_paths: List[Path], prepared_root: Path, mode: Optional[str] = None
-) -> Tuple[List["PreparedImageInput"], List[Dict[str, Any]]]:
-    """逐张预处理；单张读图/解码失败只记录该张的错误，环境问题（如磁盘满）直接抛出终止整批。"""
-    prepared: List[PreparedImageInput] = []
-    failures: List[Dict[str, Any]] = []
+def iter_image_inputs(
+    image_paths: List[Path],
+    prepared_root: Path,
+    failures: List[Dict[str, Any]],
+    mode: Optional[str] = None,
+) -> Iterator["PreparedImageInput"]:
+    """惰性逐张预处理，取到哪张才转换哪张。
+
+    单张读图/解码失败记入 failures 并跳过，环境问题（如磁盘满）直接抛出终止整批。
+    """
     for path in image_paths:
         try:
-            prepared.append(_prepare_image_input(path, prepared_root))
+            prepared = _prepare_image_input(path, prepared_root)
         except Exception as exc:
             if _is_environment_error(exc):
                 raise
             print(f"[警告] 预处理 {path} 失败: {exc}")
             failures.append(build_image_error_result(path, exc, mode))
+            continue
+        yield prepared
+
+
+def prepare_image_inputs(
+    image_paths: List[Path], prepared_root: Path, mode: Optional[str] = None
+) -> Tuple[List["PreparedImageInput"], List[Dict[str, Any]]]:
+    """一次性预处理整批，语义同 iter_image_inputs。"""
+    failures: List[Dict[str, Any]] = []
+    prepared = list(iter_image_inputs(image_paths, prepared_root, failures, mode))
     return prepared, failures
 
 
@@ -544,11 +558,13 @@ class InferencePipelineRunner:
 
         self.primary_model = self._build_primary_model()
 
-    def run(self, image_inputs: List[PreparedImageInput]) -> List[Dict[str, Any]]:
+    def run(self, image_inputs: Iterable[PreparedImageInput], total: Optional[int] = None) -> List[Dict[str, Any]]:
+        """image_inputs 可以是惰性迭代器，此时必须传 total 用于进度展示。"""
         results: List[Dict[str, Any]] = []
-        total = len(image_inputs)
+        if total is None:
+            total = len(image_inputs)
 
-        for idx, image_input in enumerate(tqdm(image_inputs, desc="推理中")):
+        for idx, image_input in enumerate(tqdm(image_inputs, desc="推理中", total=total)):
             image_path = image_input.original_path
             processing_path = image_input.processing_path
             if self.output_dir:
