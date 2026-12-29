@@ -3,6 +3,7 @@ import {
   calculateStandardDefectSize,
   computeRoundPointsTable12,
   getAutoGrade,
+  getUncalibratedPointsHint,
   isAutoCalculatedSize,
   isLegacyAreaSize,
   resolveGradeAfterLabelChange,
@@ -129,6 +130,15 @@ describe("defectStandardSizing", () => {
     ]) {
       expect(getAutoGrade(label)).toBe("");
     }
+  });
+
+  it("hints that points need calibration only for round defects sized in pixels", () => {
+    expect(getUncalibratedPointsHint("圆形缺陷(E)", "106.06px")).toBe("未定标，无法计点");
+    expect(getUncalibratedPointsHint("圆形缺陷(E)", "2.50mm / 3点")).toBe("");
+    expect(getUncalibratedPointsHint("圆形缺陷(E)", "")).toBe("");
+    expect(getUncalibratedPointsHint("圆形缺陷(E)", undefined)).toBe("");
+    expect(getUncalibratedPointsHint("未熔合(B)", "2112.20px")).toBe("");
+    expect(getUncalibratedPointsHint("条形缺陷(D)", "80.00px")).toBe("");
   });
 
   it("updates the grade when the defect type changes without losing manual grades", () => {

@@ -152,6 +152,12 @@ export function isAutoCalculatedSize(size?: string): boolean {
   );
 }
 
+/** 圆形缺陷尺寸仍为像素值时的界面提示；仅用于显示，不写入尺寸数据。 */
+export function getUncalibratedPointsHint(label?: string, size?: string): string {
+  const isPixelSize = /^\d+(?:\.\d+)?\s*px$/i.test((size || "").trim());
+  return isRoundDefectLabel(label) && isPixelSize ? "未定标，无法计点" : "";
+}
+
 export interface CalculateStandardDefectSizeParams {
   geometry: StandardSizingGeometry;
   label?: string;

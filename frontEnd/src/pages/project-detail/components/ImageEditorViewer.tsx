@@ -96,6 +96,7 @@ import {
 import {
   calculateStandardDefectSize,
   getAutoGrade,
+  getUncalibratedPointsHint,
   resolveGradeAfterLabelChange,
   isAutoCalculatedSize,
   isLegacyAreaSize,
@@ -4107,6 +4108,7 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
   // 生成缺陷编辑卡片（始终展开显示）
   const renderDefectCard = (item: DefectBase, index: number, type: 'rect' | 'polygon' | 'circle', globalIndex: number) => {
     const defectKey = `${type}-${index}`;
+    const uncalibratedHint = getUncalibratedPointsHint(item.label, item.size);
 
     return (
       <div
@@ -4199,6 +4201,15 @@ export const ImageEditorViewer: React.FC<ImageEditorViewerProps> = ({
                 placeholder="请输入尺寸"
                 addonBefore="尺寸"
                 value={item.size}
+                suffix={
+                  // 始终传入 suffix 节点，避免提示出现/消失时 Input 结构变化导致输入失焦
+                  <span
+                    title={uncalibratedHint ? '请先进行尺寸定标，定标后自动按长径换算点数' : undefined}
+                    style={{ color: '#d46b08', fontSize: 12, whiteSpace: 'nowrap' }}
+                  >
+                    {uncalibratedHint}
+                  </span>
+                }
                 onChange={(e) => updateDefectInfo(type, index, 'size', e.target.value)}
               />
             </div>
