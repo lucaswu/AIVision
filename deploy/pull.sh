@@ -84,6 +84,17 @@ if [ "$HAS_MODEL_AGENT" -eq 1 ]; then
   docker compose up -d model-volume-init
 fi
 
+# api-gateway（uid 999）和 ai-inference（uid 10001）共用 files/results 两个目录，必须是 0777。
+# 坑：卷为空时，Docker 新建容器会用镜像内同名目录的权限（0755）覆盖卷根目录；而任务跑完会
+# 清空 files 卷，所以仅靠上面的 model-volume-init 不够，下面重建容器时权限又会被重置，之后所有
+# 任务都报“文件存储异常”。放一个占位文件让卷始终非空即可避免，必须在重建容器之前执行。
+# 借用 ai-inference 服务而不是 model-volume-init，因为旧版 compose 里没有后者。
+echo
+echo "保护共享目录权限 (files/results)..."
+docker compose run --rm --no-deps -T --user 0:0 --entrypoint sh ai-inference \
+  -c 'touch /app/data/files/.keep /app/data/results/.keep && chmod 0777 /app/data/files /app/data/results' \
+  || echo "WARNING: 共享目录权限保护未成功，升级结束时会再次检查。"
+
 echo
 echo "重启应用服务: ${APP_SERVICES[*]}..."
 docker compose up -d --no-deps "${APP_SERVICES[@]}"
@@ -94,7 +105,7 @@ docker compose up -d --no-deps "${APP_SERVICES[@]}"
 # 首次启动要把所有模型的engine现场编译一遍，耗时比start_period本身还长很多，
 # 这里从容器实际的健康检查配置里读start_period，再加一点余量，而不是硬编码
 # 一个可能跟compose配置脱节的秒数。
-INFERENCE_START_PERIOD_NS=$(docker inspect -f '{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{else}}0{{end}}' ai-detection-inference 2>/dev/null || echo 0)
+INFERENCE_START_PERIOD_NS=$(docker inspect -f '{{if .Config.Healthcheck}}{{printf "%d" .Config.Healthcheck.StartPeriod}}{{else}}0{{end}}' ai-detection-inference 2>/dev/null || echo 0)
 INFERENCE_START_PERIOD_S=$((INFERENCE_START_PERIOD_NS / 1000000000))
 WAIT_SECONDS=$((INFERENCE_START_PERIOD_S > 300 ? INFERENCE_START_PERIOD_S + 60 : 300))
 echo
@@ -146,9 +157,21 @@ for name in "${CONTAINERS[@]}"; do
   fi
 done
 
+# 容器健康不代表网关能写共享目录，以网关自己的身份实际写一次。
+echo
+echo "=== 共享目录写入检查 ==="
+if docker exec ai-detection-gateway sh -c \
+  'for d in /app/data/files /app/data/results; do t="$d/.write-check-$$"; mkdir "$t" && rmdir "$t" || exit 1; done'; then
+  echo "  files/results: OK"
+else
+  echo "  files/results: 网关无法写入，检测任务会全部失败。如果是权限问题，可执行："
+  echo "    docker exec -u 0 ai-detection-inference chmod 0777 /app/data/files /app/data/results"
+  FAILED=1
+fi
+
 echo
 if [ "$FAILED" -eq 0 ]; then
-  echo "Done. IMAGE_TAG 已更新为 ${TAG}，所有容器健康。"
+  echo "Done. IMAGE_TAG 已更新为 ${TAG}，所有容器健康，共享目录可写。"
 else
   echo "Done, 但上面有失败项。如需回滚 .env 执行："
   echo "  cp $BACKUP_FILE $ENV_FILE && docker compose pull ${APP_SERVICES[*]} && docker compose up -d --no-deps ${APP_SERVICES[*]}"

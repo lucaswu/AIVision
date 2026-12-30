@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useRef } from "react";
 import { ImageEditorViewer } from "./components/ImageEditorViewer";
 import {
   List,
@@ -50,8 +50,6 @@ const ReportEditorPage: React.FC<ReportEditorPageProps> = ({
   const blobCacheRef = useRef<Map<string, File>>(new Map());
 
   const editorContainerRef = useRef<HTMLDivElement>(null);
-  const reportTitleRef = useRef<HTMLDivElement>(null);
-  const [leftSidebarWidth, setLeftSidebarWidth] = useState(280);
   const [isLeftSidebarCollapsed, setIsLeftSidebarCollapsed] = useState(false);
 
   const {
@@ -79,12 +77,7 @@ const ReportEditorPage: React.FC<ReportEditorPageProps> = ({
     handleBatchConfirm,
   } = useReportEditorState({ taskId });
 
-  useEffect(() => {
-    if (reportTitleRef.current) {
-      const measuredWidth = reportTitleRef.current.offsetWidth + 40;
-      setLeftSidebarWidth(Math.max(measuredWidth, 240));
-    }
-  }, [report?.ReportName, taskId]);
+  const reportTitle = report?.ReportName || `检测报告_${taskId.slice(-6)}`;
 
   const toggleFullScreen = () => {
     if (!document.fullscreenElement) {
@@ -96,6 +89,8 @@ const ReportEditorPage: React.FC<ReportEditorPageProps> = ({
     }
   };
 
+  // 固定宽度，避免长报告名称撑宽左侧栏、挤压右侧审图区
+  const leftSidebarWidth = 320;
   const collapsedLeftSidebarWidth = 24;
   const actualLeftSidebarWidth = isLeftSidebarCollapsed ? collapsedLeftSidebarWidth : leftSidebarWidth;
   const areBothSidebarsCollapsed = isLeftSidebarCollapsed && projectSidebarCollapsed;
@@ -172,10 +167,12 @@ const ReportEditorPage: React.FC<ReportEditorPageProps> = ({
                     </Tooltip>
                   </Space>
                 </div>
-                <Title level={4} style={{ margin: 0, fontSize: '18px', whiteSpace: 'nowrap', display: 'inline-block' }}>
-                  <div ref={reportTitleRef}>
-                    {report?.ReportName || `检测报告_${taskId.slice(-6)}`}
-                  </div>
+                <Title
+                  level={4}
+                  ellipsis={{ rows: 3, tooltip: reportTitle }}
+                  style={{ margin: 0, fontSize: '16px', overflowWrap: 'anywhere' }}
+                >
+                  {reportTitle}
                 </Title>
               </Space>
 

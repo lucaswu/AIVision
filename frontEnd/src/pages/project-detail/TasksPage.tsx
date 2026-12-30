@@ -40,6 +40,7 @@ import {
 } from "@ant-design/icons";
 import type { TableColumnsType, TreeDataNode } from "antd";
 import { useRequest } from "ahooks";
+import dayjs from "dayjs";
 import { useNavigate } from "react-router-dom";
 import { taskAPI, fileAPI } from "../../utils/api";
 import { Task, TaskStatus, FileTreeNode, TaskSubmitRequest, TASK_ERROR_LABELS } from "../../utils/data";
@@ -719,7 +720,7 @@ const CreateTaskView: React.FC<CreateTaskViewProps> = ({
 
       <div style={{ flex: 1, overflowY: "auto", minHeight: 0, paddingRight: 8 }}>
         <Card title="任务设置" style={{ marginBottom: 16 }}>
-        <Form form={form} layout="vertical" initialValues={{ Name: `检测任务_${new Date().getTime().toString().slice(-6)}` }}>
+        <Form form={form} layout="vertical" initialValues={{ Name: `检测任务_${projectName}_${dayjs().format("YYYYMMDD_HHmmss")}` }}>
           <Form.Item name="Name" label="任务名称" rules={[{ required: true, message: "请输入任务名称" }]}>
             <Input placeholder="请输入任务名称" size="large" />
           </Form.Item>
