@@ -35,6 +35,33 @@ diagnose_inference_not_ready() {
   echo "============================================================"
 }
 
+# api-gateway（uid 999）和 ai-inference（uid 10001）共用 files/results 两个卷，卷根目录必须是 0777。
+# 坑：卷为空时，Docker 新建容器会用镜像内同名目录的属主/权限（0755）覆盖卷根目录；而任务跑完
+# 会清空 files 卷，--no-deps 滚动更新又不会执行 model-volume-init，之后网关写不进去，所有任务
+# 都报“文件存储异常”。放一个占位文件让卷始终非空即可避免。需在 deploy/ 目录下、更新容器之前调用。
+protect_shared_volumes() {
+  echo "Protecting shared volume permissions..."
+  docker compose run --rm --no-deps -T --entrypoint sh model-volume-init \
+    -c 'touch /files/.keep /results/.keep && chmod 0777 /files /results'
+}
+
+# 以网关自己的身份实际写一次，而不是只看权限位。
+verify_shared_volumes() {
+  local i
+  for i in $(seq 1 15); do
+    if docker exec ai-detection-gateway sh -c \
+      'for d in /app/data/files /app/data/results; do t="$d/.write-check-$$"; mkdir "$t" && rmdir "$t" || exit 1; done' 2>/dev/null; then
+      echo "Shared volumes writable by api-gateway: OK"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: api-gateway 无法写入共享目录 /app/data/files 或 /app/data/results，检测任务会全部失败。"
+  echo "请检查 ai-detection-gateway 是否在运行；如果是权限问题，可执行："
+  echo "  docker exec -u 0 ai-detection-inference chmod 0777 /app/data/files /app/data/results"
+  return 1
+}
+
 # 快速探测默认镜像加速源是否可达（避免本机无基础镜像时卡 60s 报 TLS handshake timeout）
 mirror_reachable() {
   curl --noproxy '*' -sSI --connect-timeout 4 --max-time 5 "https://docker.m.daocloud.io/v2/" >/dev/null 2>&1
@@ -145,6 +172,9 @@ if [ "$IS_PARTIAL" -eq 1 ]; then
 
   echo "Rolling updating services: ${SERVICES[*]}..."
   cd deploy
+  if [ "$BUILD_BACKEND" -eq 1 ] || [ "$BUILD_AI" -eq 1 ]; then
+    protect_shared_volumes
+  fi
   set +e
   docker compose up -d --no-deps "${SERVICES[@]}"
   UP_STATUS=$?
@@ -187,6 +217,10 @@ else
     diagnose_inference_not_ready
     exit 1
   fi
+fi
+
+if [ "$BUILD_BACKEND" -eq 1 ] || [ "$BUILD_AI" -eq 1 ]; then
+  verify_shared_volumes
 fi
 
 echo "Done!"
