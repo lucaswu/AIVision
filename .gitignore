@@ -219,6 +219,8 @@ logs/
 
 # AI/ML specific
 models/
+# 这里是 FClip 网络结构源码，不是权重
+!model/weld/IQIDDET/src/FClip/models/
 !model/weld/IQIDDET/FClip/models/
 data/
 datasets/

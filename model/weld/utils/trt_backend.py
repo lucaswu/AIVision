@@ -193,13 +193,36 @@ def engine_cache_path(name: str, source_path: Path, precision: str = "fp16", ext
     return cache_root() / f"{name}__{digest}.engine"
 
 
-def load_yolo_model(pt_path: str, imgsz: int = 640, half: bool = True):
+DEFAULT_YOLO_IMGSZ = 640
+
+
+def _yolo_train_imgsz(pt_path: Path) -> int:
+    """读取权重里记录的训练输入尺寸（train_args.imgsz），读不到时退回 640。
+
+    直接用 YOLO(.pt) 推理时 ultralytics 会自动沿用训练尺寸，engine 则不会，必须显式
+    指定；两者不一致会让小目标漏检、错类（location_1 按 1536 训练）。"""
+    try:
+        import torch
+
+        ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
+        imgsz = int((ckpt.get("train_args") or {})["imgsz"])
+        if imgsz <= 0:
+            raise ValueError(f"无效的 imgsz: {imgsz}")
+        return imgsz
+    except Exception as exc:
+        print(f"[trt_backend] 读取 {pt_path.name} 的训练尺寸失败，按 {DEFAULT_YOLO_IMGSZ} 处理: {exc!r}")
+        return DEFAULT_YOLO_IMGSZ
+
+
+def load_yolo_model(pt_path: str, imgsz: Optional[int] = None, half: bool = True):
     """加载YOLO模型，优先用TensorRT engine（懒构建+缓存+后台异步升级），任何一步
     失败都安全回退到原始 .pt 权重。
 
     - engine 缓存已命中：直接返回 engine 版本，和原来一样快。
-    - 没命中：立即返回 PyTorch 版本（包一层可热替换代理），不阻塞调用方；真正的
+    - 没命中或缓存文件损坏：立即返回 PyTorch 版本（包一层可热替换代理），不阻塞调用方；真正的
       engine 构建丢进后台队列，建好后原地把代理换成 engine 版本。
+    - imgsz 不传时使用权重的训练尺寸。调用方若在 predict() 里显式指定了 imgsz，这里
+      也要传同一个值，engine 是按这个尺寸构建和优化的。
     """
     from ultralytics import YOLO
 
@@ -207,21 +230,25 @@ def load_yolo_model(pt_path: str, imgsz: int = 640, half: bool = True):
     if not is_tensorrt_enabled() or not pt_path_obj.exists():
         return YOLO(str(pt_path))
 
+    if imgsz is None:
+        imgsz = _yolo_train_imgsz(pt_path_obj)
+
     cached = _lookup_yolo_engine_cache(pt_path_obj, imgsz, half)
     if cached is not None:
-        loaded = _load_yolo_engine_file(cached, pt_path_obj)
+        loaded = _load_yolo_engine_file(cached, pt_path_obj, imgsz)
         if loaded is not None:
             return loaded
-        return YOLO(str(pt_path))
+        print(f"[trt_backend] {pt_path_obj.stem} 的缓存 engine 不可用，先用PyTorch并在后台重新构建")
 
     pt_model = YOLO(str(pt_path))
     proxy = SwappableBackend(pt_model)
 
     def _background_build() -> None:
-        engine_path = _build_yolo_engine_now(pt_path_obj, imgsz, half)
+        # cached 非空说明缓存文件存在但加载失败，必须重建覆盖，不能再次命中它
+        engine_path = _build_yolo_engine_now(pt_path_obj, imgsz, half, rebuild=cached is not None)
         if engine_path is None:
             return
-        loaded = _load_yolo_engine_file(Path(engine_path), pt_path_obj)
+        loaded = _load_yolo_engine_file(Path(engine_path), pt_path_obj, imgsz)
         if loaded is not None:
             proxy._swap(loaded)
             print(f"[trt_backend] {pt_path_obj.stem} 后台构建完成，已热替换为 TensorRT engine 推理")
@@ -230,38 +257,55 @@ def load_yolo_model(pt_path: str, imgsz: int = 640, half: bool = True):
     return proxy
 
 
+def _yolo_engine_cache_path(pt_path: Path, imgsz: int, half: bool) -> Path:
+    # dynamic 是缓存 key 的一部分：早期按固定正方形输入构建的 engine 不能再复用
+    return engine_cache_path(
+        pt_path.stem, pt_path, precision="fp16" if half else "fp32", extra=f"imgsz{imgsz}_dynamic",
+    )
+
+
 def _lookup_yolo_engine_cache(pt_path: Path, imgsz: int, half: bool) -> Optional[Path]:
     """只查缓存是否已经存在，不触发构建。"""
-    name = pt_path.stem
-    cached = engine_cache_path(name, pt_path, precision="fp16" if half else "fp32", extra=f"imgsz{imgsz}")
+    cached = _yolo_engine_cache_path(pt_path, imgsz, half)
     return cached if cached.exists() else None
 
 
-def _load_yolo_engine_file(cached: Path, pt_path: Path):
+def _load_yolo_engine_file(cached: Path, pt_path: Path, imgsz: int):
+    import numpy as np
     from ultralytics import YOLO
 
     task_file = cached.with_suffix(".task.txt")
     try:
-        if task_file.exists():
-            task = task_file.read_text(encoding="utf-8").strip()
-            return YOLO(str(cached), task=task)
-        return YOLO(str(cached))
+        # 没有 task 记录时不能让 ultralytics 猜：它会一律当成 detect，pose/obb 模型会静默输出错误结果。
+        task = task_file.read_text(encoding="utf-8").strip()
+        model = YOLO(str(cached), task=task)
+        # 动态尺寸 engine 按调用时的 imgsz 推理，不设默认值会落到 ultralytics 的 640；
+        # predict() 里显式传入的 imgsz 仍然优先。
+        model.overrides["imgsz"] = imgsz
+        # YOLO(engine) 构造时并不读取 engine，第一次推理才加载。这里空跑一次，让损坏或
+        # 不兼容的 engine 在此处暴露并回退，而不是等到处理用户底片时才报错。
+        model.predict(np.zeros((64, 64, 3), dtype=np.uint8), verbose=False)
+        return model
     except Exception as exc:
         print(f"[trt_backend] 加载 {pt_path} 的TensorRT engine失败，回退到PyTorch权重: {str(exc) or repr(exc)}")
         return None
 
 
-def _build_yolo_engine_now(pt_path: Path, imgsz: int, half: bool) -> Optional[str]:
+def _partial_path(cached: Path) -> Path:
+    return cached.with_name(cached.name + ".partial")
+
+
+def _build_yolo_engine_now(pt_path: Path, imgsz: int, half: bool, rebuild: bool = False) -> Optional[str]:
     """用 ultralytics 自带的导出能力实际构建一次 YOLO 的 TensorRT engine（同步、
     耗时，只应该在后台队列的 worker 线程里调用）。返回engine路径字符串；任何失败
     都返回None，调用方应回退到原始.pt。"""
     _ensure_cudart_loadable()
 
     name = pt_path.stem
-    cached = engine_cache_path(name, pt_path, precision="fp16" if half else "fp32", extra=f"imgsz{imgsz}")
+    cached = _yolo_engine_cache_path(pt_path, imgsz, half)
     lock = _lock_for(str(cached))
     with lock:
-        if cached.exists():
+        if cached.exists() and not rebuild:
             return str(cached)
         try:
             import tensorrt  # noqa: F401
@@ -279,21 +323,28 @@ def _build_yolo_engine_now(pt_path: Path, imgsz: int, half: bool) -> Optional[st
             staging_dir = cache_root() / "_yolo_export_staging"
             staging_dir.mkdir(parents=True, exist_ok=True)
             staged_pt = staging_dir / pt_path.name
-            if not staged_pt.exists() or staged_pt.stat().st_mtime < pt_path.stat().st_mtime:
-                shutil.copy2(pt_path, staged_pt)
+            # 每次都重新拷贝：各版本权重同名，按修改时间判断会在回滚到较早的版本时
+            # 误用暂存区里另一个版本的权重。
+            shutil.copy2(pt_path, staged_pt)
 
             export_model = YOLO(str(staged_pt))
             task = export_model.task
+            # 必须 dynamic=True：PyTorch 推理对长条底片只补少量边（如 640x288），固定尺寸的
+            # engine 只能补成正方形，补边方式不同会让焊缝 ROI 明显偏移（实测 IoU 低至 0.64），
+            # 进而改变后续缺陷检测的结果。
             with _EXPORT_SERIALIZE_LOCK:
                 exported = export_model.export(
-                    format="engine", half=half, imgsz=imgsz, device=0, dynamic=False, simplify=True,
+                    format="engine", half=half, imgsz=imgsz, device=0, dynamic=True, batch=1, simplify=True,
                 )
             exported_path = Path(exported)
             cached.parent.mkdir(parents=True, exist_ok=True)
-            # replace()在跨文件系统/挂载点时会报Invalid cross-device link；staging
-            # 目录按设计和cached在同一个卷下不该触发，但shutil.move兜底更稳妥。
-            shutil.move(str(exported_path), str(cached))
+            # 先写 task 再放 engine：缓存命中只看 engine 是否存在，它必须最后就位。
             cached.with_suffix(".task.txt").write_text(task, encoding="utf-8")
+            # replace()在跨文件系统/挂载点时会报Invalid cross-device link，先用
+            # shutil.move挪到缓存目录的临时名，再原子改名，避免中断后留下半个engine。
+            partial = _partial_path(cached)
+            shutil.move(str(exported_path), str(partial))
+            os.replace(partial, cached)
             # 暂存目录里多余的onnx中间产物没必要留着占地方
             for leftover in staging_dir.glob(f"{staged_pt.stem}.*"):
                 if leftover != staged_pt:
@@ -418,13 +469,16 @@ def _build_generic_engine_now(
                 target_onnx = fp16_onnx
                 used_fp16 = True
 
+        partial = _partial_path(cached)
+
         def _build(onnx_file: Path) -> bool:
             try:
                 build_engine = SaveEngine(
                     EngineFromNetwork(NetworkFromOnnxPath(str(onnx_file)), config=CreateConfig()),
-                    path=str(cached),
+                    path=str(partial),
                 )
                 build_engine()
+                os.replace(partial, cached)
                 return True
             except Exception as exc:
                 print(f"[trt_backend] {cache_key_name} 用 {onnx_file.name} 构建engine失败: {str(exc) or repr(exc)}")

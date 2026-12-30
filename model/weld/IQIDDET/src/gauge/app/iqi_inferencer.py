@@ -176,7 +176,7 @@ class IQIInferencer:
 
         from utils.trt_backend import load_yolo_model
 
-        self.gauge_model = load_yolo_model(self.gauge_weights)
+        self.gauge_model = load_yolo_model(self.gauge_weights, imgsz=self.gauge_imgsz)
         self.ocr_backend = PaddleOCRSubprocessClient(
             device=self.config.ocr.device,
             det_model_name=self.config.ocr.det_model_name,
